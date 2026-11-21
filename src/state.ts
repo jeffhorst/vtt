@@ -12,6 +12,7 @@ import type {
   LosState,
   PaintObject,
   PaintState,
+  Pf1eSize,
   Point,
   RulesConfig,
   Token,
@@ -239,6 +240,30 @@ initFogCanvas(2048, 2048, true);
 
 export function getTokenRadius(): number {
   return grid.size * 0.4;
+}
+
+export function getTokenRadiusForPf1eSize(size?: Pf1eSize | string): number {
+  switch (size) {
+    case 'Fine':
+      return grid.size * 0.2;
+    case 'Diminutive':
+      return grid.size * 0.25;
+    case 'Tiny':
+      return grid.size * 0.3;
+    case 'Small':
+      return grid.size * 0.34;
+    case 'Large':
+      return grid.size * 0.9;
+    case 'Huge':
+      return grid.size * 1.4;
+    case 'Gargantuan':
+      return grid.size * 1.9;
+    case 'Colossal':
+      return grid.size * 2.9;
+    case 'Medium':
+    default:
+      return grid.size * 0.4;
+  }
 }
 
 export function screenToWorld(sx: number, sy: number): Point {

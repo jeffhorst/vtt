@@ -6,10 +6,12 @@ import { db, recordAuditLog } from './db.js';
 export interface ServerToken {
   id: number;
   ownerId: number | null;
+  characterId?: number | null;
   x: number;
   y: number;
   color: string;
   label: string;
+  size?: number;
   version: number;
   lockUserId?: number;
   lockExpiresAt?: number;
@@ -56,8 +58,16 @@ export interface ServerSceneState {
 }
 
 export type SyncDeltaOp =
-  | { type: 'token:move'; id: number; x: number; y: number; version: number }
+  | {
+      type: 'token:move';
+      id: number;
+      x: number;
+      y: number;
+      size?: number;
+      version: number;
+    }
   | { type: 'token:add'; token: ServerToken }
+  | { type: 'token:color'; id: number; color: string; version: number }
   | { type: 'token:delete'; id: number }
   | { type: 'wall:add'; wall: ServerWall }
   | { type: 'wall:update'; wall: ServerWall }
@@ -204,24 +214,28 @@ export function loadSceneFromDb(
   const tokens = (
     db
       .prepare(
-        'SELECT id, owner_id, x, y, color, label, version FROM tokens WHERE scene_id = ? ORDER BY id ASC'
+        'SELECT id, owner_id, character_id, x, y, color, label, size, version FROM tokens WHERE scene_id = ? ORDER BY id ASC'
       )
       .all(row.id) as Array<{
       id: number;
       owner_id: number | null;
+      character_id: number | null;
       x: number;
       y: number;
       color: string;
       label: string;
+      size: number | null;
       version: number;
     }>
   ).map((t) => ({
     id: t.id,
     ownerId: t.owner_id,
+    characterId: t.character_id,
     x: t.x,
     y: t.y,
     color: t.color,
     label: t.label,
+    ...(t.size ? { size: t.size } : {}),
     version: t.version || 1,
   }));
 
@@ -369,17 +383,19 @@ export function flushAuthoritativeStateNow(campaignId?: number): void {
       if (rt.dirtyTokens) {
         db.prepare('DELETE FROM tokens WHERE scene_id = ?').run(scene.id);
         const ins = db.prepare(
-          'INSERT INTO tokens (id, scene_id, owner_id, x, y, color, label, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+          'INSERT INTO tokens (id, scene_id, owner_id, character_id, x, y, color, label, size, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
         );
         for (const t of scene.tokens) {
           ins.run(
             t.id,
             scene.id,
             t.ownerId,
+            t.characterId ?? null,
             t.x,
             t.y,
             t.color,
             t.label,
+            t.size ?? null,
             t.version
           );
         }
@@ -478,6 +494,15 @@ export function broadcastDelta(
 
   scheduleAuthoritativeFlush(rt);
   return rt.currentSeq;
+}
+
+export function broadcastGlobalEvent(payload: Record<string, unknown>): void {
+  const raw = JSON.stringify(payload);
+  for (const client of clients) {
+    if (client.ws.readyState === WebSocket.OPEN) {
+      client.ws.send(raw);
+    }
+  }
 }
 
 export function broadcastSnapshotToAll(campaignId: number): void {
@@ -643,6 +668,9 @@ function handleClientAction(
 
     token.x = x;
     token.y = y;
+    if (typeof msg.size === 'number' && Number.isFinite(msg.size)) {
+      token.size = Math.min(256, Math.max(6, msg.size));
+    }
     if (dragging) {
       token.lockUserId = user.id;
       token.lockExpiresAt = now + 2500;
@@ -660,6 +688,7 @@ function handleClientAction(
         id: token.id,
         x: token.x,
         y: token.y,
+        ...(typeof token.size === 'number' ? { size: token.size } : {}),
         version: token.version,
       },
       user.id,
@@ -678,11 +707,60 @@ function handleClientAction(
     return;
   }
 
+  if (action === 'token:color') {
+    const id = Number(msg.id);
+    const color = typeof msg.color === 'string' ? msg.color.trim().slice(0, 32) : '';
+    if (!color) {
+      sendError('INVALID_INPUT', 'Invalid token color');
+      return;
+    }
+    const token = scene.tokens.find((t) => t.id === id);
+    if (!token) {
+      sendError('NOT_FOUND', 'Token not found');
+      return;
+    }
+    if (!isGm && token.ownerId !== user.id) {
+      sendError('FORBIDDEN', 'You do not have permission to recolor this token');
+      return;
+    }
+    token.color = color;
+    token.version++;
+    rt.dirtyTokens = true;
+    const seq = broadcastDelta(
+      campaignId,
+      {
+        type: 'token:color',
+        id: token.id,
+        color: token.color,
+        version: token.version,
+      },
+      user.id,
+      client.ws
+    );
+    client.ws.send(
+      JSON.stringify({
+        type: 'sync:ack',
+        reqId: clientReqId,
+        seq,
+        version: token.version,
+      })
+    );
+    return;
+  }
+
   if (action === 'token:add') {
     const x = msg.x;
     const y = msg.y;
     const color = String(msg.color ?? '#10b981').slice(0, 16);
-    const label = String(msg.label ?? 'T').trim().slice(0, 12) || 'T';
+    const label = String(msg.label ?? 'T').trim().slice(0, 32) || 'T';
+    const characterId =
+      typeof msg.characterId === 'number' && Number.isFinite(msg.characterId)
+        ? msg.characterId
+        : null;
+    const size =
+      typeof msg.size === 'number' && Number.isFinite(msg.size)
+        ? Math.min(256, Math.max(8, msg.size))
+        : undefined;
     if (!isFiniteCoord(x) || !isFiniteCoord(y)) {
       sendError('INVALID_INPUT', 'Invalid token coordinates');
       return;
@@ -690,17 +768,28 @@ function handleClientAction(
 
     const ins = db
       .prepare(
-        'INSERT INTO tokens (scene_id, owner_id, x, y, color, label, version) VALUES (?, ?, ?, ?, ?, ?, 1)'
+        'INSERT INTO tokens (scene_id, owner_id, character_id, x, y, color, label, size, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)'
       )
-      .run(scene.id, isGm ? null : user.id, x, y, color, label);
+      .run(
+        scene.id,
+        isGm ? null : user.id,
+        characterId,
+        x,
+        y,
+        color,
+        label,
+        size ?? null
+      );
 
     const newToken: ServerToken = {
       id: Number(ins.lastInsertRowid),
       ownerId: isGm ? null : user.id,
+      characterId,
       x,
       y,
       color,
       label,
+      ...(size ? { size } : {}),
       version: 1,
     };
     scene.tokens.push(newToken);

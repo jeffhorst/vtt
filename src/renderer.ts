@@ -121,12 +121,12 @@ function drawTokens(): void {
     // Token body
     ctx.beginPath();
     ctx.arc(0, 0, r, 0, Math.PI * 2);
-    ctx.fillStyle = token.color;
+    ctx.fillStyle = '#0f172a';
     ctx.fill();
 
-    // Crisp border
-    ctx.lineWidth = Math.max(2, r * 0.12);
-    ctx.strokeStyle = '#ffffff';
+    // Outer ring matches selected token color
+    ctx.lineWidth = Math.max(3, r * 0.16);
+    ctx.strokeStyle = token.color || '#22c55e';
     ctx.stroke();
 
     // Label

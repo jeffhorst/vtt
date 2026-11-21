@@ -1,7 +1,12 @@
 import type {
   AuditLogEntry,
   CampaignSummary,
+  CharacterCategory,
   ChatMessage,
+  Pf1eCharacter,
+  Pf1eCodexNode,
+  Pf1eRuleDetail,
+  Pf1eRuleSummary,
   RuleRecord,
   SavedMapSummary,
   SceneData,
@@ -282,6 +287,112 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ title, category, value }),
     }),
+
+  listPf1eCategories: () =>
+    jsonRequest<{ categories: Array<{ category: string; count: number }> }>(
+      '/api/rules/pf1e/categories'
+    ),
+
+  searchPf1eRules: (params: {
+    q?: string;
+    category?: string;
+    limit?: number;
+    offset?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params.q) qs.set('q', params.q);
+    if (params.category) qs.set('category', params.category);
+    if (params.limit !== undefined) qs.set('limit', String(params.limit));
+    if (params.offset !== undefined) qs.set('offset', String(params.offset));
+    return jsonRequest<{ rules: Pf1eRuleSummary[]; total: number }>(
+      `/api/rules/pf1e?${qs.toString()}`
+    );
+  },
+
+  getPf1eRule: (idOrSlug: number | string) =>
+    jsonRequest<{ rule: Pf1eRuleDetail }>(
+      `/api/rules/pf1e/${encodeURIComponent(String(idOrSlug))}`
+    ),
+
+  getPf1eTree: (parent = '', depth?: number) => {
+    const qs = new URLSearchParams();
+    if (parent) qs.set('parent', parent);
+    if (depth && depth > 1) qs.set('depth', String(depth));
+    const query = qs.toString();
+    return jsonRequest<{
+      nodes: Pf1eCodexNode[];
+      sublayers?: Record<string, Pf1eCodexNode[]>;
+    }>(`/api/rules/pf1e/tree${query ? `?${query}` : ''}`);
+  },
+
+  createPf1eRule: (payload: {
+    title: string;
+    category: string;
+    subcategory?: string;
+    summary?: string;
+    contentHtml?: string;
+    structured?: Record<string, unknown>;
+  }) =>
+    jsonRequest<{ rule: Pf1eRuleDetail }>('/api/rules/pf1e', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updatePf1eRule: (
+    id: number,
+    payload: {
+      title?: string;
+      category?: string;
+      subcategory?: string;
+      summary?: string;
+      contentHtml?: string;
+      structured?: Record<string, unknown>;
+    }
+  ) =>
+    jsonRequest<{ rule: Pf1eRuleDetail }>(`/api/rules/pf1e/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deletePf1eRule: (id: number) =>
+    jsonRequest<{ ok: boolean }>(`/api/rules/pf1e/${id}`, {
+      method: 'DELETE',
+    }),
+
+  listCharacters: () =>
+    jsonRequest<{ characters: Pf1eCharacter[] }>('/api/characters'),
+
+  getCharacter: (id: number) =>
+    jsonRequest<{ character: Pf1eCharacter }>(`/api/characters/${id}`),
+
+  createCharacter: (payload: Partial<Pf1eCharacter>) =>
+    jsonRequest<{ character: Pf1eCharacter }>('/api/characters', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateCharacter: (id: number, payload: Partial<Pf1eCharacter>) =>
+    jsonRequest<{ character: Pf1eCharacter }>(`/api/characters/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteCharacter: (id: number) =>
+    jsonRequest<{ ok: boolean }>(`/api/characters/${id}`, {
+      method: 'DELETE',
+    }),
+
+  importBestiaryCharacter: (
+    ruleId: number,
+    category: CharacterCategory = 'mob'
+  ) =>
+    jsonRequest<{ character: Pf1eCharacter }>(
+      '/api/characters/import-bestiary',
+      {
+        method: 'POST',
+        body: JSON.stringify({ ruleId, category }),
+      }
+    ),
 
   deleteRule: (key: string) =>
     jsonRequest<{ ok: boolean }>(`/api/rules/${encodeURIComponent(key)}`, {

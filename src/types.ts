@@ -116,6 +116,7 @@ export interface DraftWall extends Segment {
 export interface Token {
   id: number;
   ownerId?: number | null;
+  characterId?: number | null;
   x: number;
   y: number;
   color: string;
@@ -378,5 +379,265 @@ export interface SavedMapSummary {
   mime: string;
   sizeBytes: number;
   createdAt: string;
+}
+
+export interface Pf1eRaceTrait {
+  name: string;
+  description: string;
+}
+
+export interface Pf1eRaceStructured {
+  kind: 'race';
+  abilityMods: Record<string, number>;
+  anyAbilityBonus?: number;
+  size?: string;
+  creatureType?: string;
+  baseSpeedFt?: number;
+  slowAndSteady?: boolean;
+  senses: string[];
+  languages?: string;
+  traits: Pf1eRaceTrait[];
+}
+
+export interface Pf1eRuleSummary {
+  id: number;
+  slug: string;
+  title: string;
+  category: string;
+  subcategory: string;
+  summary: string;
+  structured: Pf1eRaceStructured | Record<string, unknown>;
+  sourcePath: string;
+  isCustom: boolean;
+  updatedAt: string;
+}
+
+export interface Pf1eRuleDetail extends Pf1eRuleSummary {
+  contentHtml: string;
+  createdAt: string;
+}
+
+export type CharacterCategory = 'pc' | 'npc' | 'mob';
+export type AbilityKey = 'str' | 'dex' | 'con' | 'int' | 'wis' | 'cha';
+export type Pf1eSize =
+  | 'Fine'
+  | 'Diminutive'
+  | 'Tiny'
+  | 'Small'
+  | 'Medium'
+  | 'Large'
+  | 'Huge'
+  | 'Gargantuan'
+  | 'Colossal';
+
+export interface Pf1eClassEntry {
+  name: string;
+  level: number;
+  hd: number;
+  babProgression: 'full' | '3/4' | '1/2';
+  fortGood: boolean;
+  refGood: boolean;
+  willGood: boolean;
+}
+
+export interface Pf1eSkillEntry {
+  name: string;
+  ability: AbilityKey;
+  ranks: number;
+  classSkill: boolean;
+  miscMod: number;
+  armorCheckPenaltyApplies?: boolean;
+}
+
+export interface Pf1eAttackEntry {
+  id: string;
+  name: string;
+  kind: 'melee' | 'ranged';
+  attackAbility: AbilityKey;
+  damageAbility: AbilityKey | null;
+  damageDice: string;
+  critRange: number;
+  critMult: number;
+  damageType: string;
+  range?: string;
+  ammunition?: string;
+  enhancement: number;
+  twoHanded?: boolean;
+  mods?: Pf1eWeaponMod[];
+  notes?: string;
+  bonusOverride?: number | null;
+}
+
+export interface Pf1eWeaponMod {
+  id: string;
+  name: string;
+  enabled: boolean;
+  attackMod?: number;
+  damageMod?: string;
+  damageType?: string;
+}
+
+export type Pf1eBonusType =
+  | 'untyped'
+  | 'enhancement'
+  | 'morale'
+  | 'luck'
+  | 'sacred'
+  | 'profane'
+  | 'dodge'
+  | 'circumstance'
+  | 'resistance'
+  | 'insight'
+  | 'competence'
+  | 'natural'
+  | 'deflection'
+  | 'armor'
+  | 'shield'
+  | 'alchemical'
+  | 'trait'
+  | 'racial';
+
+export interface Pf1eTypedMod {
+  id: string;
+  target: string;
+  type: Pf1eBonusType;
+  value: number;
+  note?: string;
+  enabled: boolean;
+}
+
+export interface Pf1eArmorEntry {
+  id: string;
+  name: string;
+  kind: 'armor' | 'shield' | 'natural' | 'deflection' | 'dodge' | 'misc';
+  acBonus: number;
+  maxDex: number | null;
+  armorCheckPenalty: number;
+  arcaneSpellFailure: number;
+  weight?: number;
+  properties?: string;
+  equipped: boolean;
+}
+
+export interface Pf1eSpellEntry {
+  id: string;
+  name: string;
+  level: number;
+  school: string;
+  prepared: number;
+  cast: number;
+  saveType?: string;
+  dcAbility?: AbilityKey;
+  ruleId?: number | null;
+  summary?: string;
+}
+
+export interface Pf1eFeatureEntry {
+  id: string;
+  name: string;
+  kind: 'feat' | 'trait' | 'special' | 'gear';
+  ruleId?: number | null;
+  summary?: string;
+  quantity?: number;
+  weight?: number;
+}
+
+export interface Pf1eRuleToggles {
+  classSkillBonus: boolean;
+  armorCheckPenalty: boolean;
+  maxDexCap: boolean;
+  sizeModifiers: boolean;
+  iterativeAttacks: boolean;
+}
+
+export interface Pf1eCharacter {
+  id: number;
+  ownerId: number | null;
+  category: CharacterCategory;
+  name: string;
+  race: string;
+  alignment: string;
+  size: Pf1eSize;
+  cr?: string;
+  classes: Pf1eClassEntry[];
+  tokenColor: string;
+  tokenSize: number;
+  sourceRuleId?: number | null;
+  abilities: {
+    base: Record<AbilityKey, number>;
+    racial: Record<AbilityKey, number>;
+    enhancement: Record<AbilityKey, number>;
+    temp: Record<AbilityKey, number>;
+    misc: Record<AbilityKey, number>;
+  };
+  hp: {
+    max: number;
+    current: number;
+    nonlethal: number;
+    temp: number;
+  };
+  speedFt: number;
+  initMisc: number;
+  saveMisc: {
+    fort: number;
+    ref: number;
+    will: number;
+  };
+  castingAbility: AbilityKey | null;
+  casterLevel: number;
+  senses: string[];
+  languages: string;
+  skills: Pf1eSkillEntry[];
+  attacks: Pf1eAttackEntry[];
+  acItems: Pf1eArmorEntry[];
+  feats: Pf1eFeatureEntry[];
+  traits: Pf1eFeatureEntry[];
+  specialAbilities: Pf1eFeatureEntry[];
+  spells: Pf1eSpellEntry[];
+  gear: Pf1eFeatureEntry[];
+  notes: string;
+  ruleToggles?: Partial<Pf1eRuleToggles>;
+  typedMods?: Pf1eTypedMod[];
+  sectionNotes?: Record<string, string>;
+  bio?: {
+    player?: string;
+    deity?: string;
+    homeland?: string;
+    gender?: string;
+    age?: string;
+    height?: string;
+    weight?: string;
+    hair?: string;
+    eyes?: string;
+    dr?: string;
+    sr?: number;
+    xp?: number;
+    nextLevelXp?: number;
+    conditionalModifiers?: string;
+    spellDomains?: string;
+    hiddenSkills?: string[];
+    money?: { cp: number; sp: number; gp: number; pp: number };
+    speeds?: {
+      armorFt?: number;
+      flyFt?: number;
+      maneuverability?: string;
+      swimFt?: number;
+      climbFt?: number;
+      burrowFt?: number;
+    };
+  };
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface Pf1eCodexNode {
+  id: number;
+  parentPath: string;
+  nodePath: string;
+  label: string;
+  isFolder: boolean;
+  ruleId: number | null;
+  sortOrder: number;
+  childCount: number;
 }
 

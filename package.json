@@ -9,6 +9,8 @@
     "dev": "vite",
     "server": "tsx watch server/index.ts",
     "build": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit && vite build",
+    "import:pf1e": "tsx scripts/import-pf1e.ts",
+    "build:codex-tree": "tsx scripts/build-codex-tree.ts",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit"
   },

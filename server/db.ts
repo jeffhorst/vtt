@@ -80,6 +80,18 @@ db.exec(`
     created_at TEXT NOT NULL
   );
 
+  CREATE TABLE IF NOT EXISTS characters (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    category TEXT NOT NULL DEFAULT 'pc',
+    name TEXT NOT NULL,
+    data_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_characters_category ON characters(category);
+
   CREATE TABLE IF NOT EXISTS tokens (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     scene_id INTEGER NOT NULL REFERENCES scenes(id) ON DELETE CASCADE,
@@ -170,6 +182,8 @@ function migrateLegacySchema(): void {
   ensureColumn('chat_messages', 'campaign_id', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumn('scenes', 'map_id', 'INTEGER');
   ensureColumn('scenes', 'is_default', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('tokens', 'character_id', 'INTEGER');
+  ensureColumn('tokens', 'size', 'REAL');
 
   const mapCount = db
     .prepare('SELECT COUNT(*) AS cnt FROM maps')

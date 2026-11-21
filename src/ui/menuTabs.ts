@@ -8,8 +8,14 @@ import {
 import { draw } from '../renderer';
 import { rulesConfig, runtime, tokens } from '../state';
 import { sendSyncAction } from '../sync';
-import type { DiagonalRuleMode } from '../types';
+import type {
+  CharacterCategory,
+  DiagonalRuleMode,
+  Pf1eCharacter,
+} from '../types';
+import { createBlankCharacterPayload } from './characterSheet';
 import { createAccordionSection } from './floatingWindow';
+import { PAINT_PALETTE } from './paintWindow';
 
 export interface MenuTabCallbacks {
   syncAllUI: () => void;
@@ -123,7 +129,13 @@ export function setupChatTab(pane: HTMLDivElement): () => Promise<void> {
   return refreshChat;
 }
 
-export function setupActorsTab(pane: HTMLDivElement): () => void {
+export function setupActorsTab(
+  pane: HTMLDivElement,
+  actorCallbacks?: {
+    onOpenSheet: (char: Pf1eCharacter) => void;
+    onAddCharacterToMap: (char: Pf1eCharacter) => Promise<void>;
+  }
+): { renderTokens: () => void; refreshCharacters: () => Promise<void> } {
   pane.textContent = '';
 
   const listSection = createAccordionSection(pane, 'Scene Tokens', true);
@@ -131,29 +143,266 @@ export function setupActorsTab(pane: HTMLDivElement): () => void {
   listEl.className = 'vtt-list';
   listSection.body.appendChild(listEl);
 
-  createAccordionSection(pane, 'PCs', true, 'actors-pcs');
-  createAccordionSection(pane, 'NPCs', true, 'actors-npcs');
-  createAccordionSection(pane, 'Mobs', true, 'actors-mobs');
+  const pcsAcc = createAccordionSection(pane, 'PCs', true, 'actors-pcs');
+  const npcsAcc = createAccordionSection(pane, 'NPCs', true, 'actors-npcs');
+  const mobsAcc = createAccordionSection(pane, 'Mobs', true, 'actors-mobs');
+
+  const categorySections: Array<{
+    cat: CharacterCategory;
+    label: string;
+    body: HTMLDivElement;
+  }> = [
+    { cat: 'pc', label: '+ New PC', body: pcsAcc.body },
+    { cat: 'npc', label: '+ New NPC', body: npcsAcc.body },
+    { cat: 'mob', label: '+ New Mob', body: mobsAcc.body },
+  ];
+
+  const catLists = new Map<CharacterCategory, HTMLDivElement>();
+  const catNewBtns = new Map<CharacterCategory, HTMLButtonElement>();
+
+  for (const sec of categorySections) {
+    const addBtn = document.createElement('button');
+    addBtn.type = 'button';
+    addBtn.className = 'mini-btn';
+    addBtn.textContent = sec.label;
+    addBtn.style.marginBottom = '6px';
+    addBtn.addEventListener('click', async () => {
+      try {
+        const payload = createBlankCharacterPayload(
+          sec.cat,
+          `New ${sec.cat.toUpperCase()}`
+        );
+        const { character } = await api.createCharacter(payload);
+        await refreshCharacters();
+        actorCallbacks?.onOpenSheet(character);
+      } catch (err) {
+        console.warn('Could not create character:', err);
+      }
+    });
+
+    const cList = document.createElement('div');
+    cList.className = 'vtt-list';
+    sec.body.append(addBtn, cList);
+    catNewBtns.set(sec.cat, addBtn);
+    catLists.set(sec.cat, cList);
+  }
+
+  function makeColorPickerButton(
+    initialColor: string,
+    canEdit: boolean,
+    onPick: (hex: string) => void
+  ): { btn: HTMLButtonElement; paletteBox: HTMLDivElement } {
+    let current = initialColor || '#22c55e';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'paint-swatch';
+    btn.style.width = '18px';
+    btn.style.height = '18px';
+    btn.style.flexShrink = '0';
+    btn.style.background = current;
+    btn.disabled = !canEdit;
+    btn.title = canEdit ? 'Choose token color' : 'Only GM or owner can change color';
+    if (!canEdit) btn.style.cursor = 'default';
+
+    const paletteBox = document.createElement('div');
+    paletteBox.className = 'paint-colors-box';
+    paletteBox.style.display = 'none';
+    paletteBox.style.marginTop = '4px';
+    paletteBox.style.marginBottom = '2px';
+    const paletteGrid = document.createElement('div');
+    paletteGrid.className = 'paint-palette-grid';
+    const swatches = new Map<string, HTMLButtonElement>();
+
+    const syncSwatches = () => {
+      const active = current.toLowerCase();
+      btn.style.background = current;
+      for (const [hex, sw] of swatches) {
+        sw.classList.toggle('active', hex === active);
+      }
+    };
+
+    for (const hex of PAINT_PALETTE) {
+      const sw = document.createElement('button');
+      sw.type = 'button';
+      sw.className = 'paint-swatch';
+      sw.style.background = hex;
+      sw.addEventListener('click', (e) => {
+        e.stopPropagation();
+        current = hex;
+        paletteBox.style.display = 'none';
+        syncSwatches();
+        onPick(hex);
+      });
+      swatches.set(hex.toLowerCase(), sw);
+      paletteGrid.appendChild(sw);
+    }
+    paletteBox.appendChild(paletteGrid);
+    syncSwatches();
+
+    if (canEdit) {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        paletteBox.style.display =
+          paletteBox.style.display === 'none' ? 'flex' : 'none';
+      });
+    }
+
+    return { btn, paletteBox };
+  }
+
+  async function refreshCharacters(): Promise<void> {
+    const isGm = runtime.currentUser?.role === 'gm' || runtime.currentUser?.isAdmin;
+    const npcBtn = catNewBtns.get('npc');
+    const mobBtn = catNewBtns.get('mob');
+    if (npcBtn) npcBtn.style.display = isGm ? '' : 'none';
+    if (mobBtn) mobBtn.style.display = isGm ? '' : 'none';
+
+    if (!runtime.currentUser) {
+      for (const cList of catLists.values()) {
+        cList.textContent = 'Sign in to view characters.';
+      }
+      return;
+    }
+
+    try {
+      const { characters } = await api.listCharacters();
+      for (const [cat, cList] of catLists) {
+        cList.textContent = '';
+        const filtered = characters.filter((c) => c.category === cat);
+        if (filtered.length === 0) {
+          cList.textContent = `No ${cat.toUpperCase()}s yet.`;
+          continue;
+        }
+        for (const char of filtered) {
+          const item = document.createElement('div');
+          item.className = 'vtt-list-item';
+
+          const canPlace =
+            isGm || (cat === 'pc' && char.ownerId === runtime.currentUser?.id);
+
+          const left = document.createElement('div');
+          left.className = 'panel-row';
+          left.style.flex = '1';
+          left.style.minWidth = '0';
+          left.style.gap = '6px';
+
+          const { btn: colorBtn, paletteBox } = makeColorPickerButton(
+            char.tokenColor || '#22c55e',
+            Boolean(canPlace),
+            (hex) => {
+              char.tokenColor = hex;
+              void api.updateCharacter(char.id, { tokenColor: hex }).catch(() => {});
+              for (const t of tokens) {
+                if (t.characterId === char.id) {
+                  t.color = hex;
+                  sendSyncAction({ action: 'token:color', id: t.id, color: hex });
+                }
+              }
+              renderTokens();
+              draw();
+            }
+          );
+
+          const lbl = document.createElement('span');
+          const lvl = char.classes.reduce((s, c) => s + (c.level || 0), 0);
+          const sub = char.cr ? `CR ${char.cr}` : `Lvl ${lvl}`;
+          lbl.textContent = `${char.name} (${sub})`;
+          lbl.title = lbl.textContent;
+          lbl.style.overflow = 'hidden';
+          lbl.style.textOverflow = 'ellipsis';
+          lbl.style.whiteSpace = 'nowrap';
+
+          left.append(colorBtn, lbl);
+
+          const actions = document.createElement('div');
+          actions.className = 'panel-row';
+          actions.style.flexShrink = '0';
+          actions.style.gap = '4px';
+
+          const sheetBtn = document.createElement('button');
+          sheetBtn.type = 'button';
+          sheetBtn.className = 'mini-btn';
+          sheetBtn.textContent = 'Sheet';
+          sheetBtn.addEventListener('click', () => {
+            actorCallbacks?.onOpenSheet(char);
+          });
+          actions.appendChild(sheetBtn);
+
+          if (canPlace) {
+            item.draggable = true;
+            item.style.cursor = 'grab';
+            item.title = 'Drag onto the map to place token';
+            item.addEventListener('dragstart', (e: DragEvent) => {
+              if (!e.dataTransfer) return;
+              e.dataTransfer.effectAllowed = 'copy';
+              e.dataTransfer.setData(
+                'application/x-vtt-character',
+                JSON.stringify(char)
+              );
+            });
+
+            const addMapBtn = document.createElement('button');
+            addMapBtn.type = 'button';
+            addMapBtn.className = 'mini-btn';
+            addMapBtn.textContent = 'Add';
+            addMapBtn.title = 'Add token to map';
+            addMapBtn.addEventListener('click', () => {
+              void actorCallbacks?.onAddCharacterToMap(char);
+            });
+            actions.appendChild(addMapBtn);
+
+            const delBtn = document.createElement('button');
+            delBtn.type = 'button';
+            delBtn.className = 'btn-danger-x';
+            delBtn.textContent = 'X';
+            delBtn.addEventListener('click', async () => {
+              await api.deleteCharacter(char.id).catch(() => {});
+              await refreshCharacters();
+            });
+            actions.appendChild(delBtn);
+          }
+
+          item.append(left, actions);
+          cList.append(item, paletteBox);
+        }
+      }
+    } catch {
+      for (const cList of catLists.values()) {
+        cList.textContent = 'Could not load characters.';
+      }
+    }
+  }
 
   function renderTokens(): void {
     listEl.textContent = '';
-    const isGm = runtime.currentUser?.role === 'gm';
+    const isGm =
+      runtime.currentUser?.role === 'gm' || runtime.currentUser?.isAdmin;
     for (const token of tokens) {
       const item = document.createElement('div');
       item.className = 'vtt-list-item';
       if (token.id === runtime.selectedTokenId) item.classList.add('active');
 
+      const canControl = Boolean(
+        isGm || (runtime.currentUser && token.ownerId === runtime.currentUser.id)
+      );
+
       const left = document.createElement('div');
       left.className = 'panel-row';
 
-      const swatch = document.createElement('span');
-      swatch.className = 'token-swatch';
-      swatch.style.background = token.color;
+      const { btn: colorBtn, paletteBox } = makeColorPickerButton(
+        token.color,
+        canControl,
+        (hex) => {
+          token.color = hex;
+          sendSyncAction({ action: 'token:color', id: token.id, color: hex });
+          draw();
+        }
+      );
 
       const label = document.createElement('span');
       label.textContent = token.label;
 
-      left.append(swatch, label);
+      left.append(colorBtn, label);
 
       const actions = document.createElement('div');
       actions.className = 'panel-row';
@@ -184,12 +433,12 @@ export function setupActorsTab(pane: HTMLDivElement): () => void {
       }
 
       item.append(left, actions);
-      listEl.appendChild(item);
+      listEl.append(item, paletteBox);
     }
   }
 
   renderTokens();
-  return renderTokens;
+  return { renderTokens, refreshCharacters };
 }
 
 export function setupScenesAccordion(

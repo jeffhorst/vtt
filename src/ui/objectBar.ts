@@ -21,6 +21,7 @@ export interface ObjectBarController {
 export function createObjectBar(callbacks: {
   onDelete: () => void;
   onLightsChanged: () => void;
+  onOpenCharacterSheet?: (characterId: number) => void;
 }): ObjectBarController {
   const barWin = createFloatingWindow({
     title: 'Object',
@@ -107,6 +108,12 @@ export function createObjectBar(callbacks: {
       }
       titleEl.textContent = `⠿ ${t.label}`;
       addTypeBadge('Token');
+
+      if (t.characterId) {
+        addActionBtn('Sheet', () => {
+          callbacks.onOpenCharacterSheet?.(t.characterId!);
+        });
+      }
 
       const attachedLights = lights.filter((l) => l.attachedTokenId === t.id);
       for (const l of attachedLights) {

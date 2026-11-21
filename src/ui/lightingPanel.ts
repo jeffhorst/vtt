@@ -127,6 +127,8 @@ export function populateLightingPanel(
   const ambientSelect = document.createElement('select');
   ambientSelect.className = 'vtt-select';
   ambientSelect.style.minWidth = '0';
+  ambientSelect.style.textAlign = 'center';
+  ambientSelect.style.textAlignLast = 'center';
   ambientSelect.innerHTML = `
     <option value="bright">Bright</option>
     <option value="normal">Normal</option>
@@ -137,6 +139,8 @@ export function populateLightingPanel(
   const visionSelect = document.createElement('select');
   visionSelect.className = 'vtt-select';
   visionSelect.style.minWidth = '0';
+  visionSelect.style.textAlign = 'center';
+  visionSelect.style.textAlignLast = 'center';
   visionSelect.innerHTML = `
     <option value="normal">Normal</option>
     <option value="low-light">Low-Light (2x)</option>

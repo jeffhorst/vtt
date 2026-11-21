@@ -22,9 +22,12 @@ import {
   recordAuditLog,
   seedCampaignDefaults,
 } from './db.js';
+import { pf1eDb } from './pf1eDb.js';
+import { parseBestiaryToCharacter } from './bestiaryParser.js';
 import {
   attachRealtimeServer,
   broadcastDelta,
+  broadcastGlobalEvent,
   broadcastSnapshotToAll,
   flushAuthoritativeStateNow,
   getAuthoritativeScene,
@@ -1535,6 +1538,679 @@ app.get('/api/rules', requireCampaignMember, (req: AuthedRequest, res) => {
   res.json({ rules: rows });
 });
 
+// --- PF1e Ruleset Storehouse (data/pf1e.sqlite) ---
+function toSafeFtsQuery(raw: string): string {
+  const tokens = raw
+    .trim()
+    .replace(/["'()*^:]/g, ' ')
+    .split(/\s+/)
+    .filter(Boolean);
+  return tokens.map((t) => `"${t}"*`).join(' ');
+}
+
+app.get('/api/rules/pf1e/categories', requireAuth, (_req, res) => {
+  const categories = pf1eDb
+    .prepare(
+      `SELECT category, COUNT(*) AS count
+       FROM pf1e_rules
+       GROUP BY category
+       ORDER BY category ASC`
+    )
+    .all();
+  res.json({ categories });
+});
+
+app.get('/api/rules/pf1e', requireAuth, (req, res) => {
+  const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+  const category =
+    typeof req.query.category === 'string'
+      ? req.query.category.trim().toLowerCase()
+      : '';
+  const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 50));
+  const offset = Math.max(0, Number(req.query.offset) || 0);
+
+  if (q) {
+    const ftsQuery = toSafeFtsQuery(q);
+    if (!ftsQuery) {
+      res.json({ rules: [], total: 0 });
+      return;
+    }
+    const whereCat = category ? 'AND r.category = ?' : '';
+    const params: Array<string | number> = [ftsQuery];
+    if (category) params.push(category);
+
+    const totalRow = pf1eDb
+      .prepare(
+        `SELECT COUNT(*) AS total
+         FROM pf1e_rules_fts f
+         JOIN pf1e_rules r ON r.id = f.rowid
+         WHERE pf1e_rules_fts MATCH ? ${whereCat}`
+      )
+      .get(...params) as { total: number };
+
+    const rows = pf1eDb
+      .prepare(
+        `SELECT r.id, r.slug, r.title, r.category, r.subcategory, r.summary,
+                r.structured_json AS structuredJson, r.source_path AS sourcePath,
+                r.is_custom AS isCustom, r.updated_at AS updatedAt
+         FROM pf1e_rules_fts f
+         JOIN pf1e_rules r ON r.id = f.rowid
+         WHERE pf1e_rules_fts MATCH ? ${whereCat}
+         ORDER BY bm25(pf1e_rules_fts), r.title ASC
+         LIMIT ? OFFSET ?`
+      )
+      .all(...params, limit, offset)
+      .map((r) => {
+        const row = r as Record<string, unknown>;
+        return {
+          ...row,
+          isCustom: Boolean(row.isCustom),
+          structured: JSON.parse((row.structuredJson as string) || '{}'),
+        };
+      });
+
+    res.json({ rules: rows, total: totalRow.total });
+    return;
+  }
+
+  const whereCat = category ? 'WHERE category = ?' : '';
+  const params: Array<string | number> = category ? [category] : [];
+  const totalRow = pf1eDb
+    .prepare(`SELECT COUNT(*) AS total FROM pf1e_rules ${whereCat}`)
+    .get(...params) as { total: number };
+
+  const rows = pf1eDb
+    .prepare(
+      `SELECT id, slug, title, category, subcategory, summary,
+              structured_json AS structuredJson, source_path AS sourcePath,
+              is_custom AS isCustom, updated_at AS updatedAt
+       FROM pf1e_rules
+       ${whereCat}
+       ORDER BY title ASC
+       LIMIT ? OFFSET ?`
+    )
+    .all(...params, limit, offset)
+    .map((r) => {
+      const row = r as Record<string, unknown>;
+      return {
+        ...row,
+        isCustom: Boolean(row.isCustom),
+        structured: JSON.parse((row.structuredJson as string) || '{}'),
+      };
+    });
+
+  res.json({ rules: rows, total: totalRow.total });
+});
+
+app.get('/api/rules/pf1e/tree', requireAuth, (req, res) => {
+  const parent =
+    typeof req.query.parent === 'string' ? req.query.parent.trim() : '';
+  const depth = Number(req.query.depth) || 1;
+  const selectTreeStmt = pf1eDb.prepare(
+    `SELECT id,
+            parent_path AS parentPath,
+            node_path AS nodePath,
+            label,
+            is_folder AS isFolder,
+            rule_id AS ruleId,
+            sort_order AS sortOrder,
+            child_count AS childCount
+     FROM pf1e_codex_nodes
+     WHERE parent_path = ?
+     ORDER BY sort_order ASC, label COLLATE NOCASE ASC`
+  );
+  const mapNodes = (rows: unknown[]): Array<Record<string, unknown>> =>
+    rows.map((r) => {
+      const row = r as Record<string, unknown>;
+      return {
+        ...row,
+        isFolder: Boolean(row.isFolder),
+      };
+    });
+
+  const nodes = mapNodes(selectTreeStmt.all(parent));
+  if (depth === 2 && parent === '') {
+    const sublayers: Record<string, unknown[]> = {};
+    for (const n of nodes) {
+      const np = String(n.nodePath ?? '');
+      sublayers[np] = mapNodes(selectTreeStmt.all(np));
+    }
+    res.json({ nodes, sublayers });
+    return;
+  }
+  res.json({ nodes });
+});
+
+app.get('/api/rules/pf1e/:id', requireAuth, (req, res) => {
+  const param = String(req.params.id).trim();
+  const isNum = /^\d+$/.test(param);
+  const selectCols = `SELECT id, slug, title, category, subcategory, summary,
+                    content_html AS contentHtml, structured_json AS structuredJson,
+                    source_path AS sourcePath, is_custom AS isCustom,
+                    created_at AS createdAt, updated_at AS updatedAt
+             FROM pf1e_rules`;
+  let row = (
+    isNum
+      ? pf1eDb.prepare(`${selectCols} WHERE id = ?`).get(Number(param))
+      : pf1eDb.prepare(`${selectCols} WHERE slug = ?`).get(param) ??
+        pf1eDb.prepare(`${selectCols} WHERE slug = ?`).get(param.toLowerCase())
+  ) as Record<string, unknown> | undefined;
+
+  if (!row && !isNum) {
+    const clean = param.replace(/^\/+|\/+$/g, '').toLowerCase();
+    const parts = clean.split('/');
+    const topCat = parts[0];
+    const leaf = parts[parts.length - 1];
+    if (leaf) {
+      row = (pf1eDb
+        .prepare(
+          `${selectCols} WHERE category = ? AND (slug LIKE ? OR slug = ?) LIMIT 1`
+        )
+        .get(topCat, `%/${leaf}`, leaf) ??
+        pf1eDb
+          .prepare(`${selectCols} WHERE slug LIKE ? LIMIT 1`)
+          .get(`%/${leaf}`)) as Record<string, unknown> | undefined;
+    }
+  }
+
+  if (!row) {
+    res.status(404).json({ error: 'PF1e rule not found' });
+    return;
+  }
+
+  res.json({
+    rule: {
+      ...row,
+      isCustom: Boolean(row.isCustom),
+      structured: JSON.parse((row.structuredJson as string) || '{}'),
+    },
+  });
+});
+
+app.post(
+  '/api/rules/pf1e',
+  requireGm,
+  sensitiveLimiter,
+  (req: AuthedRequest, res) => {
+    const {
+      title,
+      category,
+      subcategory,
+      summary,
+      contentHtml,
+      structured,
+      slug,
+    } = req.body as {
+      title?: string;
+      category?: string;
+      subcategory?: string;
+      summary?: string;
+      contentHtml?: string;
+      structured?: Record<string, unknown>;
+      slug?: string;
+    };
+
+    const cleanTitle = (title ?? '').trim();
+    const cleanCategory = (category ?? 'custom').trim().toLowerCase();
+    if (!cleanTitle) {
+      res.status(400).json({ error: 'Rule title is required' });
+      return;
+    }
+
+    const cleanSlug =
+      (slug ?? '').trim() ||
+      `custom/${cleanCategory}/${cleanTitle
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '')}-${Date.now()}`;
+    const now = new Date().toISOString();
+
+    const result = pf1eDb
+      .prepare(
+        `INSERT INTO pf1e_rules (
+           slug, title, category, subcategory, summary, content_html,
+           structured_json, source_path, is_custom, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, '', 1, ?, ?)`
+      )
+      .run(
+        cleanSlug,
+        cleanTitle,
+        cleanCategory,
+        (subcategory ?? '').trim(),
+        (summary ?? '').trim(),
+        contentHtml ?? '',
+        JSON.stringify(structured ?? {}),
+        now,
+        now
+      );
+
+    const id = Number(result.lastInsertRowid);
+    res.status(201).json({
+      rule: {
+        id,
+        slug: cleanSlug,
+        title: cleanTitle,
+        category: cleanCategory,
+        subcategory: (subcategory ?? '').trim(),
+        summary: (summary ?? '').trim(),
+        contentHtml: contentHtml ?? '',
+        structured: structured ?? {},
+        sourcePath: '',
+        isCustom: true,
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
+  }
+);
+
+app.patch(
+  '/api/rules/pf1e/:id',
+  requireGm,
+  sensitiveLimiter,
+  (req: AuthedRequest, res) => {
+    const id = Number(req.params.id);
+    const existing = pf1eDb
+      .prepare('SELECT * FROM pf1e_rules WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'PF1e rule not found' });
+      return;
+    }
+
+    const { title, category, subcategory, summary, contentHtml, structured } =
+      req.body as {
+        title?: string;
+        category?: string;
+        subcategory?: string;
+        summary?: string;
+        contentHtml?: string;
+        structured?: Record<string, unknown>;
+      };
+
+    const nextTitle =
+      typeof title === 'string' && title.trim()
+        ? title.trim()
+        : (existing.title as string);
+    const nextCategory =
+      typeof category === 'string' && category.trim()
+        ? category.trim().toLowerCase()
+        : (existing.category as string);
+    const nextSubcategory =
+      typeof subcategory === 'string'
+        ? subcategory.trim()
+        : (existing.subcategory as string);
+    const nextSummary =
+      typeof summary === 'string' ? summary.trim() : (existing.summary as string);
+    const nextHtml =
+      typeof contentHtml === 'string'
+        ? contentHtml
+        : (existing.content_html as string);
+    const nextStructuredJson =
+      structured !== undefined
+        ? JSON.stringify(structured)
+        : (existing.structured_json as string);
+    const now = new Date().toISOString();
+
+    pf1eDb
+      .prepare(
+        `UPDATE pf1e_rules
+         SET title = ?, category = ?, subcategory = ?, summary = ?,
+             content_html = ?, structured_json = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        nextTitle,
+        nextCategory,
+        nextSubcategory,
+        nextSummary,
+        nextHtml,
+        nextStructuredJson,
+        now,
+        id
+      );
+
+    res.json({
+      rule: {
+        id,
+        slug: existing.slug,
+        title: nextTitle,
+        category: nextCategory,
+        subcategory: nextSubcategory,
+        summary: nextSummary,
+        contentHtml: nextHtml,
+        structured: JSON.parse(nextStructuredJson || '{}'),
+        sourcePath: existing.source_path,
+        isCustom: Boolean(existing.is_custom),
+        createdAt: existing.created_at,
+        updatedAt: now,
+      },
+    });
+  }
+);
+
+app.delete(
+  '/api/rules/pf1e/:id',
+  requireGm,
+  sensitiveLimiter,
+  (req: AuthedRequest, res) => {
+    const id = Number(req.params.id);
+    pf1eDb.prepare('DELETE FROM pf1e_rules WHERE id = ?').run(id);
+    res.json({ ok: true });
+  }
+);
+
+// --- Global PF1e Characters ---
+function serializeCharacterRow(row: {
+  id: number;
+  owner_id: number | null;
+  category: string;
+  name: string;
+  data_json: string;
+  created_at: string;
+  updated_at: string;
+}) {
+  const data = JSON.parse(row.data_json || '{}') as Record<string, unknown>;
+  return {
+    ...data,
+    id: row.id,
+    ownerId: row.owner_id,
+    category: row.category,
+    name: row.name,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function canModifyCharacter(
+  user: AuthedRequest['user'],
+  ownerId: number | null,
+  category: string
+): boolean {
+  if (!user) return false;
+  if (user.isAdmin || user.role === 'gm') return true;
+  return category === 'pc' && ownerId === user.id;
+}
+
+app.get('/api/characters', requireAuth, (_req, res) => {
+  const rows = db
+    .prepare(
+      `SELECT id, owner_id, category, name, data_json, created_at, updated_at
+       FROM characters
+       ORDER BY category ASC, name ASC`
+    )
+    .all() as Array<{
+    id: number;
+    owner_id: number | null;
+    category: string;
+    name: string;
+    data_json: string;
+    created_at: string;
+    updated_at: string;
+  }>;
+  res.json({ characters: rows.map(serializeCharacterRow) });
+});
+
+app.get('/api/characters/:id', requireAuth, (req, res) => {
+  const id = Number(req.params.id);
+  const row = db
+    .prepare(
+      `SELECT id, owner_id, category, name, data_json, created_at, updated_at
+       FROM characters WHERE id = ?`
+    )
+    .get(id) as
+    | {
+        id: number;
+        owner_id: number | null;
+        category: string;
+        name: string;
+        data_json: string;
+        created_at: string;
+        updated_at: string;
+      }
+    | undefined;
+  if (!row) {
+    res.status(404).json({ error: 'Character not found' });
+    return;
+  }
+  res.json({ character: serializeCharacterRow(row) });
+});
+
+app.post(
+  '/api/characters',
+  requireAuth,
+  sensitiveLimiter,
+  (req: AuthedRequest, res) => {
+    const body = req.body as Record<string, unknown>;
+    const category =
+      body.category === 'npc' || body.category === 'mob' ? body.category : 'pc';
+    const isGmOrAdmin =
+      Boolean(req.user?.isAdmin) || req.user?.role === 'gm';
+    if (!isGmOrAdmin && category !== 'pc') {
+      res.status(403).json({ error: 'Only GMs can create NPCs or Mobs' });
+      return;
+    }
+
+    const name = String(body.name ?? '').trim() || 'Unnamed Character';
+    const ownerId =
+      isGmOrAdmin && body.ownerId !== undefined
+        ? (body.ownerId as number | null)
+        : req.user!.id;
+    const now = new Date().toISOString();
+
+    const dataObj: Record<string, unknown> = { ...body, name, category, ownerId };
+    delete dataObj.id;
+    delete dataObj.createdAt;
+    delete dataObj.updatedAt;
+
+    const result = db
+      .prepare(
+        `INSERT INTO characters (owner_id, category, name, data_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(ownerId, category, name, JSON.stringify(dataObj), now, now);
+
+    const id = Number(result.lastInsertRowid);
+    const created = db
+      .prepare(
+        `SELECT id, owner_id, category, name, data_json, created_at, updated_at
+         FROM characters WHERE id = ?`
+      )
+      .get(id) as {
+      id: number;
+      owner_id: number | null;
+      category: string;
+      name: string;
+      data_json: string;
+      created_at: string;
+      updated_at: string;
+    };
+
+    const character = serializeCharacterRow(created);
+    broadcastGlobalEvent({ type: 'character:changed', action: 'upsert', character });
+    res.status(201).json({ character });
+  }
+);
+
+app.post(
+  '/api/characters/import-bestiary',
+  requireGm,
+  sensitiveLimiter,
+  (req: AuthedRequest, res) => {
+    const { ruleId, category } = req.body as {
+      ruleId?: number;
+      category?: 'npc' | 'mob';
+    };
+    const row = pf1eDb
+      .prepare(
+        'SELECT id, title, content_html AS contentHtml FROM pf1e_rules WHERE id = ?'
+      )
+      .get(Number(ruleId)) as
+      | { id: number; title: string; contentHtml: string }
+      | undefined;
+    if (!row) {
+      res.status(404).json({ error: 'Bestiary entry not found' });
+      return;
+    }
+
+    const targetCat = category === 'npc' ? 'npc' : 'mob';
+    const parsed = parseBestiaryToCharacter({
+      title: row.title,
+      contentHtml: row.contentHtml,
+      ruleId: row.id,
+      category: targetCat,
+      ownerId: req.user!.id,
+    });
+
+    const now = new Date().toISOString();
+    const result = db
+      .prepare(
+        `INSERT INTO characters (owner_id, category, name, data_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        parsed.ownerId,
+        parsed.category,
+        parsed.name,
+        JSON.stringify(parsed),
+        now,
+        now
+      );
+
+    const id = Number(result.lastInsertRowid);
+    const created = db
+      .prepare(
+        `SELECT id, owner_id, category, name, data_json, created_at, updated_at
+         FROM characters WHERE id = ?`
+      )
+      .get(id) as {
+      id: number;
+      owner_id: number | null;
+      category: string;
+      name: string;
+      data_json: string;
+      created_at: string;
+      updated_at: string;
+    };
+
+    const character = serializeCharacterRow(created);
+    broadcastGlobalEvent({ type: 'character:changed', action: 'upsert', character });
+    res.status(201).json({ character });
+  }
+);
+
+app.patch(
+  '/api/characters/:id',
+  requireAuth,
+  sensitiveLimiter,
+  (req: AuthedRequest, res) => {
+    const id = Number(req.params.id);
+    const existing = db
+      .prepare(
+        `SELECT id, owner_id, category, name, data_json, created_at, updated_at
+         FROM characters WHERE id = ?`
+      )
+      .get(id) as
+      | {
+          id: number;
+          owner_id: number | null;
+          category: string;
+          name: string;
+          data_json: string;
+          created_at: string;
+          updated_at: string;
+        }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Character not found' });
+      return;
+    }
+    if (!canModifyCharacter(req.user, existing.owner_id, existing.category)) {
+      res.status(403).json({ error: 'Permission denied' });
+      return;
+    }
+
+    const prevData = JSON.parse(existing.data_json || '{}') as Record<
+      string,
+      unknown
+    >;
+    const patch = req.body as Record<string, unknown>;
+    const isGmOrAdmin =
+      Boolean(req.user?.isAdmin) || req.user?.role === 'gm';
+
+    const nextCategory =
+      isGmOrAdmin &&
+      (patch.category === 'pc' ||
+        patch.category === 'npc' ||
+        patch.category === 'mob')
+        ? patch.category
+        : existing.category;
+    const nextName =
+      typeof patch.name === 'string' && patch.name.trim()
+        ? patch.name.trim()
+        : existing.name;
+    const nextOwnerId =
+      isGmOrAdmin && patch.ownerId !== undefined
+        ? (patch.ownerId as number | null)
+        : existing.owner_id;
+
+    const merged: Record<string, unknown> = {
+      ...prevData,
+      ...patch,
+      name: nextName,
+      category: nextCategory,
+      ownerId: nextOwnerId,
+    };
+    delete merged.id;
+    delete merged.createdAt;
+    delete merged.updatedAt;
+
+    const now = new Date().toISOString();
+    db.prepare(
+      `UPDATE characters
+       SET owner_id = ?, category = ?, name = ?, data_json = ?, updated_at = ?
+       WHERE id = ?`
+    ).run(nextOwnerId, nextCategory, nextName, JSON.stringify(merged), now, id);
+
+    const updated = db
+      .prepare(
+        `SELECT id, owner_id, category, name, data_json, created_at, updated_at
+         FROM characters WHERE id = ?`
+      )
+      .get(id) as typeof existing;
+
+    const character = serializeCharacterRow(updated);
+    broadcastGlobalEvent({ type: 'character:changed', action: 'upsert', character });
+    res.json({ character });
+  }
+);
+
+app.delete(
+  '/api/characters/:id',
+  requireAuth,
+  sensitiveLimiter,
+  (req: AuthedRequest, res) => {
+    const id = Number(req.params.id);
+    const existing = db
+      .prepare('SELECT id, owner_id, category FROM characters WHERE id = ?')
+      .get(id) as
+      | { id: number; owner_id: number | null; category: string }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Character not found' });
+      return;
+    }
+    if (!canModifyCharacter(req.user, existing.owner_id, existing.category)) {
+      res.status(403).json({ error: 'Permission denied' });
+      return;
+    }
+
+    db.prepare('DELETE FROM characters WHERE id = ?').run(id);
+    broadcastGlobalEvent({ type: 'character:changed', action: 'delete', id });
+    res.json({ ok: true });
+  }
+);
+
 app.put(
   '/api/rules/:key',
   requireGm,
@@ -1680,14 +2356,17 @@ app.post(
   sensitiveLimiter,
   (req: AuthedRequest, res) => {
     const campaignId = req.user!.campaignId!;
-    const { message } = req.body as { message?: string };
+    const { message, senderName } = req.body as {
+      message?: string;
+      senderName?: string;
+    };
     const text = (message ?? '').trim().slice(0, 500);
     if (!text) {
       res.status(400).json({ error: 'Message cannot be empty' });
       return;
     }
 
-    const sender = req.user!.displayName;
+    const sender = (senderName ?? '').trim().slice(0, 80) || req.user!.displayName;
     const rollResult = evaluateDiceCommand(text);
     const createdAt = new Date().toISOString();
 

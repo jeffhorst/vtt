@@ -30,6 +30,7 @@ interface SyncCallbacks {
   onUiSync: () => void;
   onChatMessage?: (msg: ChatMessage) => void;
   onRulesChanged?: () => void;
+  onCharactersChanged?: () => void;
   onStatusChange?: (status: SyncConnectionState) => void;
 }
 
@@ -170,8 +171,21 @@ function applyDeltaOp(op: Record<string, unknown>): void {
     if (token) {
       token.x = Number(op.x);
       token.y = Number(op.y);
+      if (typeof op.size === 'number') token.size = op.size;
       token.version = Number(op.version ?? token.version ?? 1);
       invalidateLosCache();
+      draw();
+    }
+    return;
+  }
+
+  if (type === 'token:color') {
+    const id = Number(op.id);
+    const token = tokens.find((t) => t.id === id);
+    if (token && typeof op.color === 'string') {
+      token.color = op.color;
+      token.version = Number(op.version ?? token.version ?? 1);
+      callbacks.onUiSync();
       draw();
     }
     return;
@@ -398,5 +412,10 @@ function handleServerMessage(msg: Record<string, unknown>): void {
   if (type === 'sync:ack') {
     const seq = Number(msg.seq ?? 0);
     if (seq > lastSeq) lastSeq = seq;
+    return;
+  }
+
+  if (type === 'character:changed') {
+    callbacks.onCharactersChanged?.();
   }
 }

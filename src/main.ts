@@ -53,6 +53,7 @@ import {
   fogCtx,
   getActiveMapDimensions,
   getActiveMapSource,
+  getTokenRadiusForPf1eSize,
   grid,
   initFogCanvas,
   initPaintCanvas,
@@ -74,6 +75,7 @@ import type {
   FloatingWindowInstance,
   FogTool,
   LightSource,
+  Pf1eCharacter,
   ToolMode,
 } from './types';
 import {
@@ -91,6 +93,13 @@ import {
   type LightingPanelController,
 } from './ui/lightingPanel';
 import { createObjectBar, type ObjectBarController } from './ui/objectBar';
+import { createCodexWindow } from './ui/codexWindow';
+import {
+  getLastFocusedCharacterId,
+  getOpenCharacter,
+  openCharacterSheet,
+  saveAndRefreshOpenCharacter,
+} from './ui/characterSheet';
 import { applyThemeColor, getSavedThemeColor } from './ui/theme';
 import {
   PAINT_PALETTE,
@@ -205,7 +214,44 @@ function syncGridUI(): void {
 }
 
 function setGridSize(nextSize: number): void {
-  grid.size = Math.min(256, Math.max(16, nextSize));
+  const prevSize = grid.size;
+  const clamped = Math.min(256, Math.max(16, nextSize));
+  grid.size = clamped;
+
+  if (prevSize > 0 && clamped !== prevSize) {
+    const scale = clamped / prevSize;
+    for (const t of tokens) {
+      t.x = grid.offsetX + (t.x - grid.offsetX) * scale;
+      t.y = grid.offsetY + (t.y - grid.offsetY) * scale;
+      if (typeof t.size === 'number') {
+        t.size = Math.max(6, t.size * scale);
+      }
+      sendSyncAction({
+        action: 'token:move',
+        id: t.id,
+        x: Math.round(t.x * 10) / 10,
+        y: Math.round(t.y * 10) / 10,
+        ...(typeof t.size === 'number' ? { size: Math.round(t.size * 10) / 10 } : {}),
+        dragging: false,
+      });
+    }
+    for (const w of walls) {
+      w.x1 = grid.offsetX + (w.x1 - grid.offsetX) * scale;
+      w.y1 = grid.offsetY + (w.y1 - grid.offsetY) * scale;
+      w.x2 = grid.offsetX + (w.x2 - grid.offsetX) * scale;
+      w.y2 = grid.offsetY + (w.y2 - grid.offsetY) * scale;
+      sendSyncAction({
+        action: 'wall:update',
+        id: w.id,
+        x1: w.x1,
+        y1: w.y1,
+        x2: w.x2,
+        y2: w.y2,
+      });
+    }
+    invalidateLosCache();
+  }
+
   syncGridUI();
   draw();
   sendSyncAction({ action: 'grid:update', grid: { ...grid } });
@@ -1010,6 +1056,20 @@ canvas.addEventListener('contextmenu', (e: MouseEvent) => {
   }
 });
 
+canvas.addEventListener('dblclick', (e: MouseEvent) => {
+  if (runtime.activeTool !== 'select') return;
+  const world = screenToWorld(e.clientX, e.clientY);
+  const hit = findTokenAt(world.x, world.y);
+  if (hit?.characterId) {
+    void api
+      .getCharacter(hit.characterId)
+      .then(({ character }) => {
+        openCharacterSheet(character, characterSheetCallbacks);
+      })
+      .catch(() => {});
+  }
+});
+
 function deleteSelectedItem(): boolean {
   if (deletePaintSelection()) {
     objectBar?.sync(false);
@@ -1094,10 +1154,26 @@ mapInput.addEventListener('change', (e: Event) => {
 
 window.addEventListener('dragover', (e: DragEvent) => {
   e.preventDefault();
+  if (e.dataTransfer?.types.includes('application/x-vtt-character')) {
+    e.dataTransfer.dropEffect = 'copy';
+  }
 });
 
 window.addEventListener('drop', (e: DragEvent) => {
   e.preventDefault();
+  const charJson = e.dataTransfer?.getData('application/x-vtt-character');
+  if (charJson) {
+    try {
+      const char = JSON.parse(charJson) as Pf1eCharacter;
+      const rect = canvas.getBoundingClientRect();
+      const wx = (e.clientX - rect.left - camera.x) / camera.zoom;
+      const wy = (e.clientY - rect.top - camera.y) / camera.zoom;
+      void addCharacterToMap(char, { x: wx, y: wy });
+    } catch (err) {
+      console.warn('Could not drop character token:', err);
+    }
+    return;
+  }
   const file = e.dataTransfer?.files?.[0];
   if (file) loadMapFile(file);
 });
@@ -1154,6 +1230,7 @@ function bindWindowToggle(
 
 const vttMenuBtn = addBarButton('Menu');
 const vttToolsBtn = addBarButton('Tools');
+const vttCodexBtn = addBarButton('Codex');
 const vttCenterBtn = addBarButton('Center');
 const vttLobbyBtn = addBarButton('Lobby');
 const vttViewModeBtn = addBarButton('GM');
@@ -1261,6 +1338,7 @@ vttViewModeBtn.addEventListener('click', () => {
 
 let syncMenuToggle = () => { };
 let syncToolsToggle = () => { };
+let syncCodexToggle = () => { };
 
 const menuWin = createFloatingWindow({
   title: 'Menu',
@@ -1309,7 +1387,73 @@ const refreshScenes = setupScenesAccordion(scenePane, {
   },
 });
 const refreshChat = setupChatTab(menuWin.tabPanes['Chat']);
-renderActorsList = setupActorsTab(menuWin.tabPanes['Actors']);
+let refreshActorsCharacters: (() => Promise<void>) | undefined;
+async function addCharacterToMap(
+  char: Pf1eCharacter,
+  worldPos?: { x: number; y: number }
+): Promise<void> {
+  let targetChar = char;
+  if (char.category === 'mob') {
+    const base = char.name.trim();
+    let maxNum = 0;
+    for (const t of tokens) {
+      if (t.label === base) maxNum = Math.max(maxNum, 1);
+      const m = t.label.match(
+        new RegExp(`^${base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s+(\\d+)$`)
+      );
+      if (m) maxNum = Math.max(maxNum, Number(m[1]));
+    }
+    const nextName = `${base} ${maxNum + 1}`;
+    const { character: copy } = await api.createCharacter({
+      ...char,
+      id: undefined,
+      name: nextName,
+      category: 'mob',
+    });
+    targetChar = copy;
+    await refreshActorsCharacters?.();
+  }
+
+  const cx = worldPos
+    ? worldPos.x
+    : (window.innerWidth / 2 - camera.x) / camera.zoom;
+  const cy = worldPos
+    ? worldPos.y
+    : (window.innerHeight / 2 - camera.y) / camera.zoom;
+  const isEvenFootprint =
+    targetChar.size === 'Large' ||
+    targetChar.size === 'Gargantuan' ||
+    targetChar.size === 'Colossal';
+  const halfOffset = isEvenFootprint ? 0 : grid.size / 2;
+  const snappedX =
+    Math.floor((cx - grid.offsetX) / grid.size) * grid.size +
+    grid.offsetX +
+    halfOffset;
+  const snappedY =
+    Math.floor((cy - grid.offsetY) / grid.size) * grid.size +
+    grid.offsetY +
+    halfOffset;
+  const tokenRadius = Math.round(getTokenRadiusForPf1eSize(targetChar.size));
+
+  sendSyncAction({
+    action: 'token:add',
+    x: snappedX,
+    y: snappedY,
+    color: targetChar.tokenColor || '#22c55e',
+    label: targetChar.name,
+    size: tokenRadius,
+    characterId: targetChar.id,
+  });
+}
+
+const actorsCtrl = setupActorsTab(menuWin.tabPanes['Actors'], {
+  onOpenSheet: (char) => {
+    openCharacterSheet(char, characterSheetCallbacks);
+  },
+  onAddCharacterToMap: (char) => addCharacterToMap(char),
+});
+renderActorsList = actorsCtrl.renderTokens;
+refreshActorsCharacters = actorsCtrl.refreshCharacters;
 
 let refreshConfig = async () => { };
 
@@ -1988,12 +2132,121 @@ syncLosUI();
 syncMenuToggle = bindWindowToggle(vttMenuBtn, menuWin);
 syncToolsToggle = bindWindowToggle(vttToolsBtn, toolsWin);
 
+const characterSheetCallbacks = {
+  onRoll: async (label: string, expr: string) => {
+    await api.sendChat(`/roll ${expr}`, label).catch(() => {});
+    await refreshChat();
+  },
+  onPostText: async (text: string) => {
+    await api.sendChat(text).catch(() => {});
+    await refreshChat();
+  },
+  onInspectRule: (ruleId: number) => {
+    void codexCtrl.openRule(ruleId).then(() => syncCodexToggle());
+  },
+  onCharacterSaved: () => {
+    void refreshActorsCharacters?.();
+  },
+};
+
+const codexCtrl = createCodexWindow({
+  onPostToChat: () => refreshChat(),
+  onApplyRule: (rule) => {
+    if (rule.category === 'bestiary') {
+      void api
+        .importBestiaryCharacter(rule.id, 'mob')
+        .then(({ character }) => {
+          openCharacterSheet(character, characterSheetCallbacks);
+          return refreshActorsCharacters?.();
+        })
+        .catch(() => {});
+      return;
+    }
+
+    const targetId = getLastFocusedCharacterId();
+    const char = targetId !== null ? getOpenCharacter(targetId) : null;
+    if (!char) return;
+
+    if (rule.category === 'races') {
+      const st = rule.structured as Partial<import('./types').Pf1eRaceStructured>;
+      char.race = rule.title;
+      if (st?.kind === 'race') {
+        if (st.size) char.size = st.size as import('./types').Pf1eSize;
+        if (st.baseSpeedFt !== undefined) char.speedFt = st.baseSpeedFt;
+        if (st.senses) char.senses = [...st.senses];
+        if (st.languages) char.languages = st.languages;
+        char.abilities.racial = {
+          str: st.abilityMods?.str ?? 0,
+          dex: st.abilityMods?.dex ?? 0,
+          con: st.abilityMods?.con ?? 0,
+          int: st.abilityMods?.int ?? 0,
+          wis: st.abilityMods?.wis ?? 0,
+          cha: st.abilityMods?.cha ?? 0,
+        };
+      }
+    } else if (rule.category === 'feats') {
+      char.feats.push({
+        id: `feat-${Date.now()}`,
+        name: rule.title,
+        kind: 'feat',
+        ruleId: rule.id,
+        summary: rule.summary,
+      });
+    } else if (rule.category === 'magic') {
+      char.spells.push({
+        id: `sp-${Date.now()}`,
+        name: rule.title,
+        level: 1,
+        school: '',
+        prepared: 1,
+        cast: 0,
+        ruleId: rule.id,
+        summary: rule.summary,
+      });
+    } else if (rule.category === 'traits') {
+      char.traits.push({
+        id: `trait-${Date.now()}`,
+        name: rule.title,
+        kind: 'trait',
+        ruleId: rule.id,
+        summary: rule.summary,
+      });
+    } else {
+      char.gear.push({
+        id: `gear-${Date.now()}`,
+        name: rule.title,
+        kind: 'gear',
+        ruleId: rule.id,
+        summary: rule.summary,
+      });
+    }
+
+    saveAndRefreshOpenCharacter(char);
+    void api.updateCharacter(char.id, char).catch(() => {});
+  },
+  onClose: () => syncCodexToggle(),
+});
+syncCodexToggle = bindWindowToggle(vttCodexBtn, codexCtrl.win);
+vttCodexBtn.addEventListener('click', () => {
+  if (codexCtrl.win.state.open) {
+    void codexCtrl.refresh();
+  }
+});
+
 objectBar = createObjectBar({
   onDelete: () => {
     deleteSelectedItem();
   },
   onLightsChanged: () => {
     lightingCtrl?.syncUI();
+  },
+  onOpenCharacterSheet: (characterId) => {
+    void api
+      .getCharacter(characterId)
+      .then(({ character }) => {
+        openCharacterSheet(character, characterSheetCallbacks);
+      })
+      .catch(() => {});
   },
 });
 
@@ -2035,7 +2288,13 @@ const lobbyView = createLobbyView({
     lobbyView.hide();
     await restoreState(syncAllUI);
     applyViewModeAfterRestore();
-    await Promise.all([refreshScenes(), refreshChat(), refreshConfig()]);
+    await Promise.all([
+      refreshScenes(),
+      refreshChat(),
+      refreshConfig(),
+      refreshActorsCharacters?.(),
+      codexCtrl.refresh(),
+    ]);
     connectRealtimeSync();
   },
   onLogout: () => {
@@ -2053,6 +2312,9 @@ initRealtimeSync({
   },
   onRulesChanged: () => {
     void refreshConfig();
+  },
+  onCharactersChanged: () => {
+    void refreshActorsCharacters?.();
   },
   onStatusChange: (status: SyncConnectionState) => {
     if (status === 'connected') {
@@ -2085,7 +2347,13 @@ void (async () => {
     }
     await restoreState(syncAllUI);
     applyViewModeAfterRestore();
-    await Promise.all([refreshScenes(), refreshChat(), refreshConfig()]);
+    await Promise.all([
+      refreshScenes(),
+      refreshChat(),
+      refreshConfig(),
+      refreshActorsCharacters?.(),
+      codexCtrl.refresh(),
+    ]);
     connectRealtimeSync();
   } catch {
     loginView.show();
