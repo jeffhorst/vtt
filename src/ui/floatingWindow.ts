@@ -81,7 +81,12 @@ export function createFloatingWindow({
       typeof saved?.y === 'number'
         ? Math.max(8, Math.min(window.innerHeight - 48, saved.y))
         : y,
-    w: typeof saved?.w === 'number' ? saved.w : w,
+    w:
+      w === 'auto'
+        ? 'auto'
+        : saved?.w === 'auto' || typeof saved?.w === 'number'
+        ? saved.w
+        : w,
     h:
       saved?.h === 'auto' || typeof saved?.h === 'number' ? saved.h : h,
     rotation: typeof saved?.rotation === 'number' ? saved.rotation : 0,
@@ -198,7 +203,7 @@ export function createFloatingWindow({
   function render(): void {
     win.style.left = `${state.x}px`;
     win.style.top = `${state.y}px`;
-    win.style.width = `${state.w}px`;
+    win.style.width = state.w === 'auto' ? 'auto' : `${state.w}px`;
     win.style.height =
       state.collapsed || state.h === 'auto' ? 'auto' : `${state.h}px`;
     win.style.transform = state.rotation ? `rotate(${state.rotation}deg)` : '';
@@ -369,7 +374,7 @@ export function createFloatingWindow({
           startY: e.clientY,
           origX: state.x,
           origY: state.y,
-          origW: state.w,
+          origW: typeof state.w === 'number' ? state.w : win.offsetWidth,
           origH:
             typeof state.h === 'number'
               ? state.h
@@ -514,7 +519,7 @@ export function createAccordionSection(
 
   headerEl.addEventListener('click', (e) => {
     const target = e.target as HTMLElement | null;
-    if (target?.closest('.accordion-popout-btn')) return;
+    if (target?.closest('button')) return;
     toggleAccordion();
   });
   headerEl.addEventListener('keydown', (e) => {
@@ -595,5 +600,5 @@ export function createAccordionSection(
   render();
   section.append(headerEl, body);
   parent.appendChild(section);
-  return { section, body };
+  return { section, body, header: headerEl };
 }

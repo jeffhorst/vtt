@@ -1,12 +1,21 @@
 import { api } from './api';
 import { loadPaintObjectsLocal } from './paint/paintEngine';
-import { draw, invalidateLosCache } from './renderer';
 import {
+  draw,
+  forceFogRevealResync,
+  invalidateLosCache,
+  setOnFogRevealedCallback,
+} from './renderer';
+import { normalizeLoadedWallGroups } from './wallTools';
+import {
+  activeVfx,
+  automations,
   camera,
   clearMapMedia,
   fog,
   fogCanvas,
   fogCtx,
+  getActiveMapDimensions,
   getActiveMapSource,
   grid,
   initFogCanvas,
@@ -14,6 +23,10 @@ import {
   lighting,
   lights,
   los,
+  mapBufferCanvas,
+  mapBufferCtx,
+  mapTailSnapshotCanvas,
+  mapTailSnapshotCtx,
   paintCanvas,
   paintCtx,
   paintObjects,
@@ -130,11 +143,30 @@ function restoreFogBlob(blob: Blob | null | undefined): Promise<void> {
     const fogUrl = URL.createObjectURL(blob);
     const fogImg = new Image();
     fogImg.onload = () => {
-      fogCanvas.width = fogImg.width;
-      fogCanvas.height = fogImg.height;
+      const fw = fogImg.naturalWidth || fogImg.width;
+      const fh = fogImg.naturalHeight || fogImg.height;
+      // Ignore corrupt 1x1 fog blobs caused by CSS-sized WebP/GIF elements;
+      // keep the full map dimensions and trigger a fresh dynamic fog reveal.
+      if (fw < 64 || fh < 64) {
+        const dims = getActiveMapDimensions();
+        const targetW = dims && dims.width >= 64 ? dims.width : Math.max(2048, fogCanvas.width);
+        const targetH = dims && dims.height >= 64 ? dims.height : Math.max(2048, fogCanvas.height);
+        initFogCanvas(targetW, targetH, true);
+        forceFogRevealResync();
+        runtime.fogDirty = true;
+        URL.revokeObjectURL(fogUrl);
+        resolve();
+        return;
+      }
+      const dims = getActiveMapDimensions();
+      const targetW = dims && dims.width >= 64 ? dims.width : fw;
+      const targetH = dims && dims.height >= 64 ? dims.height : fh;
+      fogCanvas.width = targetW;
+      fogCanvas.height = targetH;
       fogCtx.globalCompositeOperation = 'source-over';
       fogCtx.clearRect(0, 0, fogCanvas.width, fogCanvas.height);
-      fogCtx.drawImage(fogImg, 0, 0);
+      fogCtx.drawImage(fogImg, 0, 0, targetW, targetH);
+      forceFogRevealResync();
       URL.revokeObjectURL(fogUrl);
       resolve();
     };
@@ -168,43 +200,276 @@ function restorePaintBlob(blob: Blob | null | undefined): Promise<void> {
   });
 }
 
+type VideoWithRvfc = HTMLVideoElement & {
+  requestVideoFrameCallback?: (
+    callback: (
+      now: number,
+      metadata: { mediaTime?: number; presentedFrames?: number }
+    ) => void
+  ) => number;
+};
+
+function createHiddenMapVideoElement(url: string): HTMLVideoElement {
+  const video = document.createElement('video');
+  video.muted = true;
+  video.loop = false;
+  video.playsInline = true;
+  video.preload = 'auto';
+  // Keep inside viewport bounds with near-zero opacity so Chromium never throttles or evicts the hardware video decoder
+  video.style.position = 'fixed';
+  video.style.left = '0px';
+  video.style.top = '0px';
+  video.style.width = '2px';
+  video.style.height = '2px';
+  video.style.opacity = '0.001';
+  video.style.zIndex = '-1';
+  video.style.pointerEvents = 'none';
+  video.src = url;
+  return video;
+}
+
+function attachSingleVideoSnapshotLoop(video: HTMLVideoElement): void {
+  let awaitingPostSeekFrame = false;
+  let postSeekFramesSeen = 0;
+  let crossfadeStartMs: number | null = null;
+  let hasCapturedFrame = false;
+
+  const triggerSnapshotWrap = () => {
+    if (video !== runtime.mapVideo || awaitingPostSeekFrame) return;
+    if (
+      hasCapturedFrame &&
+      mapBufferCanvas.width > 0 &&
+      mapBufferCanvas.height > 0
+    ) {
+      if (
+        mapTailSnapshotCanvas.width !== mapBufferCanvas.width ||
+        mapTailSnapshotCanvas.height !== mapBufferCanvas.height
+      ) {
+        mapTailSnapshotCanvas.width = mapBufferCanvas.width;
+        mapTailSnapshotCanvas.height = mapBufferCanvas.height;
+      }
+      mapTailSnapshotCtx.clearRect(
+        0,
+        0,
+        mapTailSnapshotCanvas.width,
+        mapTailSnapshotCanvas.height
+      );
+      mapTailSnapshotCtx.drawImage(mapBufferCanvas, 0, 0);
+    }
+    awaitingPostSeekFrame = true;
+    postSeekFramesSeen = 0;
+    crossfadeStartMs = null;
+    try {
+      video.currentTime = 0.04;
+    } catch {
+      // ignore seek errors
+    }
+    if (video.paused) {
+      void video.play().catch(() => {});
+    }
+  };
+
+  const processDecodedVideoFrame = (mediaTime: number) => {
+    if (video !== runtime.mapVideo) return;
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+    if (vw <= 0 || vh <= 0) return;
+
+    if (mapBufferCanvas.width !== vw || mapBufferCanvas.height !== vh) {
+      mapBufferCanvas.width = vw;
+      mapBufferCanvas.height = vh;
+      mapTailSnapshotCanvas.width = vw;
+      mapTailSnapshotCanvas.height = vh;
+    }
+
+    const dur = video.duration;
+    // Wrap 0.18s before EOF so we never hit trailing container black/flush frames
+    if (
+      !awaitingPostSeekFrame &&
+      hasCapturedFrame &&
+      Number.isFinite(dur) &&
+      dur > 1.2 &&
+      mediaTime >= dur - 0.18
+    ) {
+      triggerSnapshotWrap();
+      return;
+    }
+
+    if (awaitingPostSeekFrame) {
+      if (video.seeking || (Number.isFinite(dur) && mediaTime > 1.2)) {
+        return;
+      }
+      postSeekFramesSeen += 1;
+      // Wait until the 2nd post-seek decoded frame so the D3D11 hardware surface is guaranteed settled
+      if (postSeekFramesSeen < 2) {
+        return;
+      }
+      awaitingPostSeekFrame = false;
+      crossfadeStartMs = performance.now();
+    }
+
+    if (video.seeking || video.readyState < 2) {
+      return;
+    }
+
+    if (
+      crossfadeStartMs !== null &&
+      mapTailSnapshotCanvas.width > 0 &&
+      mapTailSnapshotCanvas.height > 0
+    ) {
+      const fadeDurMs = Math.min(
+        900,
+        Math.max(300, (Number.isFinite(dur) ? dur : 5) * 150)
+      );
+      const elapsed = performance.now() - crossfadeStartMs;
+      if (elapsed < fadeDurMs) {
+        const t = Math.min(1, Math.max(0, elapsed / fadeDurMs));
+        const blend = 0.5 - 0.5 * Math.cos(t * Math.PI);
+        mapBufferCtx.save();
+        mapBufferCtx.globalCompositeOperation = 'source-over';
+        mapBufferCtx.globalAlpha = 1;
+        mapBufferCtx.drawImage(mapTailSnapshotCanvas, 0, 0);
+        mapBufferCtx.globalAlpha = blend;
+        mapBufferCtx.drawImage(video, 0, 0);
+        mapBufferCtx.restore();
+      } else {
+        crossfadeStartMs = null;
+        mapBufferCtx.save();
+        mapBufferCtx.globalCompositeOperation = 'source-over';
+        mapBufferCtx.globalAlpha = 1;
+        mapBufferCtx.drawImage(video, 0, 0);
+        mapBufferCtx.restore();
+      }
+    } else {
+      mapBufferCtx.save();
+      mapBufferCtx.globalCompositeOperation = 'source-over';
+      mapBufferCtx.globalAlpha = 1;
+      mapBufferCtx.drawImage(video, 0, 0);
+      mapBufferCtx.restore();
+    }
+
+    hasCapturedFrame = true;
+    draw();
+  };
+
+  video.addEventListener('ended', () => {
+    triggerSnapshotWrap();
+  });
+
+  video.addEventListener('timeupdate', () => {
+    if (video !== runtime.mapVideo) return;
+    const dur = video.duration;
+    if (
+      !awaitingPostSeekFrame &&
+      hasCapturedFrame &&
+      Number.isFinite(dur) &&
+      dur > 1.2 &&
+      video.currentTime >= dur - 0.18
+    ) {
+      triggerSnapshotWrap();
+    }
+  });
+
+  const rvfcVideo = video as VideoWithRvfc;
+  if (typeof rvfcVideo.requestVideoFrameCallback === 'function') {
+    const onFrame = (
+      _now: number,
+      metadata: { mediaTime?: number; presentedFrames?: number }
+    ) => {
+      if (video !== runtime.mapVideo) return;
+      const mediaTime =
+        typeof metadata?.mediaTime === 'number'
+          ? metadata.mediaTime
+          : video.currentTime;
+      processDecodedVideoFrame(mediaTime);
+      if (video.paused && !video.seeking && !awaitingPostSeekFrame) {
+        void video.play().catch(() => {});
+      }
+      rvfcVideo.requestVideoFrameCallback!(onFrame);
+    };
+    rvfcVideo.requestVideoFrameCallback(onFrame);
+  } else {
+    video.addEventListener('timeupdate', () => {
+      processDecodedVideoFrame(video.currentTime);
+    });
+  }
+}
+
 export function loadMapMediaFromBlob(
   blob: Blob
 ): Promise<{ width: number; height: number }> {
   const type = blob.type.toLowerCase();
   if (type.startsWith('video/')) {
     return new Promise((resolve, reject) => {
+      clearMapMedia();
       const url = URL.createObjectURL(blob);
-      const video = document.createElement('video');
-      video.muted = true;
-      video.loop = true;
-      video.playsInline = true;
-      video.autoplay = true;
-      video.preload = 'auto';
-      video.style.position = 'fixed';
-      video.style.left = '-9999px';
-      video.style.top = '-9999px';
-      video.style.width = '1px';
-      video.style.height = '1px';
-      video.style.opacity = '0';
-      video.style.zIndex = '-1';
-      video.style.pointerEvents = 'none';
+      const primary = createHiddenMapVideoElement(url);
+      primary.autoplay = true;
+      document.body.appendChild(primary);
 
-      video.onloadeddata = () => {
-        clearMapMedia();
+      let settled = false;
+      let loadTimeout: ReturnType<typeof setTimeout> | null = null;
+
+      const finalizeVideo = () => {
+        if (settled) return;
+        settled = true;
+        if (loadTimeout) {
+          clearTimeout(loadTimeout);
+          loadTimeout = null;
+        }
         runtime.mapObjectUrl = url;
-        runtime.mapVideo = video;
+        runtime.mapVideo = primary;
+        runtime.mapVideoStandby = null;
         runtime.mapBlob = blob;
         runtime.mapIsAnimated = true;
-        document.body.appendChild(video);
-        void video.play().catch(() => {});
-        resolve({ width: video.videoWidth, height: video.videoHeight });
+
+        const w = primary.videoWidth || 2048;
+        const h = primary.videoHeight || 2048;
+        mapBufferCanvas.width = w;
+        mapBufferCanvas.height = h;
+        mapTailSnapshotCanvas.width = w;
+        mapTailSnapshotCanvas.height = h;
+        mapBufferCtx.clearRect(0, 0, w, h);
+        try {
+          mapBufferCtx.drawImage(primary, 0, 0);
+          mapTailSnapshotCtx.clearRect(0, 0, w, h);
+          mapTailSnapshotCtx.drawImage(primary, 0, 0);
+        } catch {
+          // frame may not be decoded yet if settled via metadata/timeout
+        }
+
+        attachSingleVideoSnapshotLoop(primary);
+        void primary.play().catch(() => {});
+        resolve({ width: w, height: h });
       };
-      video.onerror = () => {
+
+      primary.onloadeddata = finalizeVideo;
+      primary.onloadedmetadata = () => {
+        if (primary.videoWidth > 0 && primary.videoHeight > 0) {
+          finalizeVideo();
+        }
+      };
+      primary.onerror = () => {
+        if (settled) return;
+        settled = true;
+        if (loadTimeout) {
+          clearTimeout(loadTimeout);
+          loadTimeout = null;
+        }
+        primary.remove();
         URL.revokeObjectURL(url);
         reject(new Error('Failed to decode map video'));
       };
-      video.src = url;
+
+      loadTimeout = setTimeout(() => {
+        finalizeVideo();
+      }, 4000);
+
+      try {
+        primary.load();
+      } catch {
+        // ignore load errors
+      }
     });
   }
 
@@ -216,13 +481,13 @@ export function loadMapMediaFromBlob(
       img.style.position = 'fixed';
       img.style.left = '-9999px';
       img.style.top = '-9999px';
-      img.style.width = '1px';
-      img.style.height = '1px';
       img.style.opacity = '0';
       img.style.zIndex = '-1';
       img.style.pointerEvents = 'none';
     }
     img.onload = () => {
+      const naturalW = img.naturalWidth || img.width || 2048;
+      const naturalH = img.naturalHeight || img.height || 2048;
       clearMapMedia();
       runtime.mapObjectUrl = url;
       runtime.mapImage = img;
@@ -231,7 +496,7 @@ export function loadMapMediaFromBlob(
       if (isAnimatedImg) {
         document.body.appendChild(img);
       }
-      resolve({ width: img.width, height: img.height });
+      resolve({ width: naturalW, height: naturalH });
     };
     img.onerror = () => {
       URL.revokeObjectURL(url);
@@ -304,7 +569,12 @@ async function applySceneDataImpl(
     runtime.selectedPaintObjectId = null;
     runtime.selectedWallId = null;
     runtime.selectedLightId = null;
+    runtime.selectedAutomationId = null;
+    runtime.pendingAutomationDraft = null;
     runtime.draftWall = null;
+    runtime.wallChain = null;
+    runtime.wallSnapPreview = null;
+    activeVfx.length = 0;
   }
 
   Object.assign(grid, scene.grid);
@@ -317,6 +587,9 @@ async function applySceneDataImpl(
   if (scene.fog.brushSize) fog.brushSize = scene.fog.brushSize;
   los.enabled = Boolean(scene.los.enabled);
   los.peek = Boolean(scene.los.peek);
+  if (typeof scene.los.wallSnap === 'boolean') {
+    los.wallSnap = scene.los.wallSnap;
+  }
 
   if (scene.lighting) {
     lighting.enabled = Boolean(scene.lighting.enabled);
@@ -326,11 +599,18 @@ async function applySceneDataImpl(
     lights.length = 0;
     lights.push(...scene.lights);
   }
+  if (Array.isArray(scene.automations)) {
+    automations.length = 0;
+    automations.push(...scene.automations);
+  } else if (sceneChanged) {
+    automations.length = 0;
+  }
 
   tokens.length = 0;
   tokens.push(...scene.tokens);
   walls.length = 0;
   walls.push(...scene.walls);
+  normalizeLoadedWallGroups(walls);
   if (Array.isArray(scene.paintObjects)) {
     paintObjects.length = 0;
     paintObjects.push(...scene.paintObjects);
@@ -354,13 +634,15 @@ async function applySceneDataImpl(
 
     if (!scene.hasMap || !mapBlob) {
       clearMapMedia();
-      initFogCanvas(2048, 2048, !sceneChanged);
+      initFogCanvas(2048, 2048, true);
       initPaintCanvas(2048, 2048, false);
+      forceFogRevealResync();
     } else {
       const dims = await loadMapMediaFromBlob(mapBlob);
       if (seq !== applySeq) return;
-      initFogCanvas(dims.width, dims.height, !sceneChanged);
+      initFogCanvas(dims.width, dims.height, true);
       initPaintCanvas(dims.width, dims.height, false);
+      forceFogRevealResync();
     }
 
     if (fogBlob) {
@@ -393,11 +675,17 @@ export async function flushDirtyBlobsNow(): Promise<void> {
   try {
     if (runtime.fogDirty) {
       runtime.fogDirty = false;
-      const fogBlob = await new Promise<Blob | null>((resolve) =>
-        fogCanvas.toBlob(resolve, 'image/png')
-      );
-      if (fogBlob) {
-        await api.uploadSceneFog(sceneId, fogBlob);
+      if (
+        runtime.currentUser &&
+        fogCanvas.width >= 64 &&
+        fogCanvas.height >= 64
+      ) {
+        const fogBlob = await new Promise<Blob | null>((resolve) =>
+          fogCanvas.toBlob(resolve, 'image/png')
+        );
+        if (fogBlob) {
+          await api.uploadSceneFog(sceneId, fogBlob);
+        }
       }
     }
 
@@ -415,13 +703,19 @@ export async function flushDirtyBlobsNow(): Promise<void> {
   }
 }
 
-export function scheduleSave(): void {
+export function scheduleSave(delayMs = 300): void {
   if (!runtime.fogDirty && !runtime.paintDirty) return;
   clearTimeout(blobSaveTimer);
   blobSaveTimer = setTimeout(() => {
     void flushDirtyBlobsNow();
-  }, 300);
+  }, delayMs);
 }
+
+setOnFogRevealedCallback(() => {
+  if (runtime.currentUser) {
+    scheduleSave(650);
+  }
+});
 
 export async function restoreState(onUiSync: () => void): Promise<void> {
   try {

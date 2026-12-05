@@ -64,6 +64,7 @@ db.exec(`
     paint_objects_json TEXT NOT NULL DEFAULT '[]',
     lighting_json TEXT NOT NULL DEFAULT '{"enabled":false,"ambient":"darkness"}',
     lights_json TEXT NOT NULL DEFAULT '[]',
+    automations_json TEXT NOT NULL DEFAULT '[]',
     is_active INTEGER NOT NULL DEFAULT 0,
     is_default INTEGER NOT NULL DEFAULT 0,
     version INTEGER NOT NULL DEFAULT 1,
@@ -96,6 +97,7 @@ db.exec(`
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     scene_id INTEGER NOT NULL REFERENCES scenes(id) ON DELETE CASCADE,
     owner_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    controlled_by_json TEXT,
     x REAL NOT NULL,
     y REAL NOT NULL,
     color TEXT NOT NULL,
@@ -111,6 +113,9 @@ db.exec(`
     y1 REAL NOT NULL,
     x2 REAL NOT NULL,
     y2 REAL NOT NULL,
+    mx REAL,
+    my REAL,
+    group_id TEXT,
     open INTEGER NOT NULL DEFAULT 0,
     secret INTEGER NOT NULL DEFAULT 0,
     revealed INTEGER NOT NULL DEFAULT 0,
@@ -137,6 +142,63 @@ db.exec(`
     roll_result TEXT,
     created_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS chat_archives (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    campaign_id INTEGER NOT NULL DEFAULT 1 REFERENCES campaigns(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    messages_json TEXT NOT NULL DEFAULT '[]',
+    content_html TEXT NOT NULL DEFAULT '',
+    message_count INTEGER NOT NULL DEFAULT 0,
+    created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_chat_archives_campaign
+    ON chat_archives(campaign_id, id ASC);
+
+  CREATE TABLE IF NOT EXISTS handouts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    campaign_id INTEGER NOT NULL DEFAULT 1 REFERENCES campaigns(id) ON DELETE CASCADE,
+    parent_id INTEGER REFERENCES handouts(id) ON DELETE CASCADE,
+    node_type TEXT NOT NULL DEFAULT 'file',
+    file_kind TEXT NOT NULL DEFAULT 'text',
+    name TEXT NOT NULL,
+    mime TEXT NOT NULL DEFAULT '',
+    storage_path TEXT,
+    external_url TEXT,
+    text_content TEXT,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    visible_to_players INTEGER NOT NULL DEFAULT 0,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    tags TEXT NOT NULL DEFAULT '',
+    linked_map_id INTEGER,
+    linked_automation_asset_id INTEGER,
+    linked_avatar_file TEXT,
+    created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_handouts_campaign_parent
+    ON handouts(campaign_id, parent_id, node_type, name);
+
+  CREATE TABLE IF NOT EXISTS automation_assets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    campaign_id INTEGER NOT NULL DEFAULT 1 REFERENCES campaigns(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'vfx',
+    mime TEXT NOT NULL DEFAULT '',
+    storage_path TEXT,
+    external_url TEXT,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_automation_assets_campaign
+    ON automation_assets(campaign_id, kind, name);
 
   CREATE TABLE IF NOT EXISTS audit_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -173,17 +235,32 @@ function migrateLegacySchema(): void {
     'TEXT NOT NULL DEFAULT \'{"enabled":false,"ambient":"darkness"}\''
   );
   ensureColumn('scenes', 'lights_json', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn('tokens', 'avatar_url', 'TEXT');
+  ensureColumn('tokens', 'avatar_x', 'REAL');
+  ensureColumn('tokens', 'avatar_y', 'REAL');
+  ensureColumn('tokens', 'avatar_zoom', 'REAL');
   ensureColumn('scenes', 'version', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumn('tokens', 'version', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumn('walls', 'secret', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn('walls', 'revealed', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn('walls', 'version', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumn('walls', 'mx', 'REAL');
+  ensureColumn('walls', 'my', 'REAL');
+  ensureColumn('walls', 'group_id', 'TEXT');
   ensureColumn('rules', 'campaign_id', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumn('chat_messages', 'campaign_id', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumn('scenes', 'map_id', 'INTEGER');
   ensureColumn('scenes', 'is_default', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn('tokens', 'character_id', 'INTEGER');
   ensureColumn('tokens', 'size', 'REAL');
+  ensureColumn('tokens', 'vision', 'TEXT');
+  ensureColumn('tokens', 'hidden', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('tokens', 'controlled_by_json', 'TEXT');
+  ensureColumn('scenes', 'automations_json', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn('handouts', 'tags', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn('handouts', 'linked_map_id', 'INTEGER');
+  ensureColumn('handouts', 'linked_automation_asset_id', 'INTEGER');
+  ensureColumn('handouts', 'linked_avatar_file', 'TEXT');
 
   const mapCount = db
     .prepare('SELECT COUNT(*) AS cnt FROM maps')

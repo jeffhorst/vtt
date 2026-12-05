@@ -1,6 +1,9 @@
 import type {
   ActiveDrag,
   ActiveRuler,
+  ActiveVfxInstance,
+  AutomationAsset,
+  AutomationShapeKind,
   CameraState,
   CellCoord,
   DraftWall,
@@ -12,13 +15,18 @@ import type {
   LosState,
   PaintObject,
   PaintState,
+  Pf1eCharacter,
   Pf1eSize,
   Point,
   RulesConfig,
+  SceneAutomation,
   Token,
   ToolMode,
   User,
+  WallChainSession,
+  WallDrawMode,
   WallSegment,
+  WallSnapIndicator,
 } from './types';
 
 export const MIN_ZOOM = 0.15;
@@ -42,9 +50,52 @@ export const fog: FogState = {
   brushSize: 100,
 };
 
+function loadSavedWallPrefs(): { wallSnap: boolean; wallDrawMode: WallDrawMode } {
+  try {
+    const raw = localStorage.getItem('vtt-wall-prefs');
+    if (raw) {
+      const parsed = JSON.parse(raw) as {
+        wallSnap?: boolean;
+        wallDrawMode?: WallDrawMode;
+      };
+      const mode: WallDrawMode =
+        parsed.wallDrawMode === 'chain' ||
+        parsed.wallDrawMode === 'rect' ||
+        parsed.wallDrawMode === 'ellipse'
+          ? parsed.wallDrawMode
+          : 'line';
+      return {
+        wallSnap: parsed.wallSnap !== false,
+        wallDrawMode: mode,
+      };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return { wallSnap: true, wallDrawMode: 'line' };
+}
+
+export function saveWallPrefs(): void {
+  try {
+    localStorage.setItem(
+      'vtt-wall-prefs',
+      JSON.stringify({
+        wallSnap: los.wallSnap !== false,
+        wallDrawMode: los.wallDrawMode ?? 'line',
+      })
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
+
+const initialWallPrefs = loadSavedWallPrefs();
+
 export const los: LosState = {
   enabled: false,
   peek: false,
+  wallSnap: initialWallPrefs.wallSnap,
+  wallDrawMode: initialWallPrefs.wallDrawMode,
 };
 
 export const lighting: LightingState = {
@@ -55,13 +106,13 @@ export const lighting: LightingState = {
 
 export const lights: LightSource[] = [];
 
-export const tokens: Token[] = [
-  { id: 1, x: 224, y: 224, color: '#e05a47', label: 'P1' },
-  { id: 2, x: 352, y: 224, color: '#4a90e2', label: 'P2' },
-];
+export const tokens: Token[] = [];
 
 export const walls: WallSegment[] = [];
 export const paintObjects: PaintObject[] = [];
+export const automations: SceneAutomation[] = [];
+export const automationAssets: AutomationAsset[] = [];
+export const activeVfx: ActiveVfxInstance[] = [];
 
 export const activeDrags = new Map<number, ActiveDrag>();
 export const activeFogStrokes = new Map<number, Point>();
@@ -103,6 +154,21 @@ if (!paintPreviewContext) {
 }
 export const paintPreviewCtx: CanvasRenderingContext2D = paintPreviewContext;
 
+export const mapBufferCanvas = document.createElement('canvas');
+const mapBufferContext = mapBufferCanvas.getContext('2d');
+if (!mapBufferContext) {
+  throw new Error('Could not initialize 2D context for map buffer canvas');
+}
+export const mapBufferCtx: CanvasRenderingContext2D = mapBufferContext;
+
+export const mapTailSnapshotCanvas = document.createElement('canvas');
+const mapTailSnapshotContext = mapTailSnapshotCanvas.getContext('2d');
+if (!mapTailSnapshotContext) {
+  throw new Error('Could not initialize 2D context for map tail snapshot canvas');
+}
+export const mapTailSnapshotCtx: CanvasRenderingContext2D =
+  mapTailSnapshotContext;
+
 export const paintState: PaintState = {
   tool: 'brush',
   primaryColor: '#ef4444',
@@ -119,11 +185,24 @@ export interface AppRuntime {
   selectedPaintObjectId: number | null;
   selectedWallId: number | null;
   selectedLightId: number | null;
+  selectedAutomationId: number | null;
   pendingLight: LightPreset | null;
+  pendingAutomationDraft: {
+    shapeKind: AutomationShapeKind;
+    startWorld: Point | null;
+    currentWorld: Point | null;
+    radiusFt: number;
+    widthFt: number;
+    templateKey?: string;
+  } | null;
+  cameraShake: { until: number; intensity: number } | null;
   cursorWorldPos: { x: number; y: number } | null;
   draftWall: DraftWall | null;
+  wallChain: WallChainSession | null;
+  wallSnapPreview: WallSnapIndicator | null;
   mapImage: HTMLImageElement | null;
   mapVideo: HTMLVideoElement | null;
+  mapVideoStandby: HTMLVideoElement | null;
   mapIsAnimated: boolean;
   mapObjectUrl: string | null;
   mapBlob: Blob | null;
@@ -131,8 +210,180 @@ export interface AppRuntime {
   activeSceneName: string;
   currentUser: User | null;
   simulatePlayerView: boolean;
+  charactersLoaded: boolean;
   fogDirty: boolean;
   paintDirty: boolean;
+}
+
+export const characterCacheById = new Map<number, Pf1eCharacter>();
+export const campaignUsers: User[] = [];
+
+export interface ResolvedTokenVision {
+  lowLight: boolean;
+  darkvisionFt: number;
+  seeInDarkness: boolean;
+}
+
+export function isPcToken(token: Token): boolean {
+  if (token.characterId !== null && token.characterId !== undefined) {
+    const char = characterCacheById.get(token.characterId);
+    if (char) {
+      return char.category === 'pc';
+    }
+    return token.ownerId !== null && token.ownerId !== undefined;
+  }
+  return true;
+}
+
+export function canControlToken(token: Token): boolean {
+  const u = runtime.currentUser;
+  if (!u) return false;
+  if (u.role === 'gm' || u.isAdmin) return true;
+  if (Array.isArray(token.controlledBy)) {
+    return token.controlledBy.includes(u.id);
+  }
+  return isPcToken(token) || token.ownerId === u.id;
+}
+
+export function hasPlayerVision(token: Token): boolean {
+  if (token.hidden) return false;
+  if (Array.isArray(token.controlledBy)) {
+    return token.controlledBy.length > 0;
+  }
+  return isPcToken(token);
+}
+
+export function getTokenControlSummary(token: Token): string {
+  if (!Array.isArray(token.controlledBy)) {
+    return 'Default';
+  }
+  if (token.controlledBy.length === 0) {
+    return 'GM Only';
+  }
+  if (token.controlledBy.length === 1) {
+    const uid = token.controlledBy[0];
+    const u = campaignUsers.find((usr) => usr.id === uid);
+    return u ? u.displayName || u.username : '1 Player';
+  }
+  return `${token.controlledBy.length} Players`;
+}
+
+const LOW_LIGHT_RACES = new Set([
+  'elf',
+  'half-elf',
+  'gnome',
+  'catfolk',
+  'kitsune',
+  'merfolk',
+  'nagaji',
+  'suli',
+  'sylph',
+  'tengu',
+  'vanara',
+  'vishkanya',
+]);
+
+const DARKVISION_60_RACES = new Set([
+  'dwarf',
+  'half-orc',
+  'orc',
+  'aasimar',
+  'tiefling',
+  'dhampir',
+  'goblin',
+  'hobgoblin',
+  'ifrit',
+  'kobold',
+  'oread',
+  'ratfolk',
+  'undine',
+  'wayang',
+]);
+
+const DARKVISION_120_RACES = new Set(['drow', 'duergar']);
+
+const BOTH_60_RACES = new Set(['fetchling', 'strix']);
+const BOTH_120_RACES = new Set(['svirfneblin']);
+
+export function resolveTokenVision(token: Token): ResolvedTokenVision {
+  if (token.vision === 'normal') {
+    return { lowLight: false, darkvisionFt: 0, seeInDarkness: false };
+  }
+  if (token.vision === 'low-light') {
+    return { lowLight: true, darkvisionFt: 0, seeInDarkness: false };
+  }
+  if (token.vision === 'darkvision') {
+    return { lowLight: false, darkvisionFt: 60, seeInDarkness: false };
+  }
+
+  let lowLight = false;
+  let darkvisionFt = 0;
+  let seeInDarkness = false;
+
+  const char =
+    token.characterId !== null && token.characterId !== undefined
+      ? characterCacheById.get(token.characterId)
+      : undefined;
+
+  if (char) {
+    const texts: string[] = [
+      ...(char.senses ?? []),
+      ...(char.traits ?? []).map((t) => `${t.name} ${t.summary ?? ''}`),
+      ...(char.specialAbilities ?? []).map(
+        (s) => `${s.name} ${s.summary ?? ''}`
+      ),
+      ...(char.feats ?? []).map((f) => `${f.name} ${f.summary ?? ''}`),
+    ];
+
+    for (const raw of texts) {
+      if (/see in darkness/i.test(raw)) {
+        seeInDarkness = true;
+      }
+      if (/low[-\s]?light/i.test(raw)) {
+        lowLight = true;
+      }
+      const dvMatch = raw.match(/darkvision\s*(\d+)?/i);
+      if (dvMatch) {
+        const ft = dvMatch[1] ? Number(dvMatch[1]) : 60;
+        if (Number.isFinite(ft) && ft > darkvisionFt) {
+          darkvisionFt = ft;
+        }
+      }
+    }
+
+    const raceKey = (char.race ?? '').trim().toLowerCase();
+    if (raceKey) {
+      if (BOTH_120_RACES.has(raceKey)) {
+        lowLight = true;
+        darkvisionFt = Math.max(darkvisionFt, 120);
+      } else if (BOTH_60_RACES.has(raceKey)) {
+        lowLight = true;
+        darkvisionFt = Math.max(darkvisionFt, 60);
+      } else if (LOW_LIGHT_RACES.has(raceKey)) {
+        lowLight = true;
+      } else if (DARKVISION_120_RACES.has(raceKey)) {
+        darkvisionFt = Math.max(darkvisionFt, 120);
+      } else if (DARKVISION_60_RACES.has(raceKey)) {
+        darkvisionFt = Math.max(darkvisionFt, 60);
+      }
+    }
+
+    return { lowLight, darkvisionFt, seeInDarkness };
+  }
+
+  // Unlinked token convenience: check label race hint or global fallback
+  const labelLower = token.label.trim().toLowerCase();
+  if (/^(elf|half-elf|gnome)\b/.test(labelLower)) {
+    lowLight = true;
+  } else if (/^(dwarf|half-orc|orc|tiefling|aasimar)\b/.test(labelLower)) {
+    darkvisionFt = 60;
+  } else if (lighting.visionMode === 'low-light') {
+    lowLight = true;
+  } else if (lighting.visionMode === 'darkvision') {
+    darkvisionFt = 60;
+  }
+
+  return { lowLight, darkvisionFt, seeInDarkness };
 }
 
 export const rulesConfig: RulesConfig = {
@@ -147,11 +398,17 @@ export const runtime: AppRuntime = {
   selectedPaintObjectId: null,
   selectedWallId: null,
   selectedLightId: null,
+  selectedAutomationId: null,
   pendingLight: null,
+  pendingAutomationDraft: null,
+  cameraShake: null,
   cursorWorldPos: null,
   draftWall: null,
+  wallChain: null,
+  wallSnapPreview: null,
   mapImage: null,
   mapVideo: null,
+  mapVideoStandby: null,
   mapIsAnimated: false,
   mapObjectUrl: null,
   mapBlob: null,
@@ -159,6 +416,7 @@ export const runtime: AppRuntime = {
   activeSceneName: 'Arena',
   currentUser: null,
   simulatePlayerView: false,
+  charactersLoaded: false,
   fogDirty: false,
   paintDirty: false,
 };
@@ -174,6 +432,13 @@ export function clearMapMedia(): void {
     runtime.mapVideo.load();
     runtime.mapVideo.remove();
     runtime.mapVideo = null;
+  }
+  if (runtime.mapVideoStandby) {
+    runtime.mapVideoStandby.pause();
+    runtime.mapVideoStandby.removeAttribute('src');
+    runtime.mapVideoStandby.load();
+    runtime.mapVideoStandby.remove();
+    runtime.mapVideoStandby = null;
   }
   if (runtime.mapImage) {
     runtime.mapImage.remove();
@@ -202,7 +467,10 @@ export function getActiveMapDimensions(): {
     };
   }
   if (runtime.mapImage) {
-    return { width: runtime.mapImage.width, height: runtime.mapImage.height };
+    return {
+      width: runtime.mapImage.naturalWidth || runtime.mapImage.width,
+      height: runtime.mapImage.naturalHeight || runtime.mapImage.height,
+    };
   }
   return null;
 }
@@ -231,7 +499,7 @@ export function initFogCanvas(w: number, h: number, fill = true): void {
   fogCanvas.height = h;
   if (fill) {
     fogCtx.globalCompositeOperation = 'source-over';
-    fogCtx.fillStyle = '#0a0c10';
+    fogCtx.fillStyle = '#030407';
     fogCtx.fillRect(0, 0, w, h);
   }
 }
@@ -241,6 +509,18 @@ initFogCanvas(2048, 2048, true);
 export function getTokenRadius(): number {
   return grid.size * 0.4;
 }
+
+export const PF1E_SIZES: readonly Pf1eSize[] = [
+  'Fine',
+  'Diminutive',
+  'Tiny',
+  'Small',
+  'Medium',
+  'Large',
+  'Huge',
+  'Gargantuan',
+  'Colossal',
+];
 
 export function getTokenRadiusForPf1eSize(size?: Pf1eSize | string): number {
   switch (size) {
@@ -266,10 +546,31 @@ export function getTokenRadiusForPf1eSize(size?: Pf1eSize | string): number {
   }
 }
 
+export function getPf1eSizeForToken(token: Token): Pf1eSize {
+  if (typeof token.size === 'number' && Number.isFinite(token.size)) {
+    let best: Pf1eSize = 'Medium';
+    let bestDiff = Infinity;
+    for (const sz of PF1E_SIZES) {
+      const diff = Math.abs(getTokenRadiusForPf1eSize(sz) - token.size);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        best = sz;
+      }
+    }
+    return best;
+  }
+  if (token.characterId !== null && token.characterId !== undefined) {
+    const char = characterCacheById.get(token.characterId);
+    if (char?.size) return char.size;
+  }
+  return 'Medium';
+}
+
 export function screenToWorld(sx: number, sy: number): Point {
+  const rect = document.getElementById('table')?.getBoundingClientRect();
   return {
-    x: (sx - camera.x) / camera.zoom,
-    y: (sy - camera.y) / camera.zoom,
+    x: (sx - (rect?.left ?? 0) - camera.x) / camera.zoom,
+    y: (sy - (rect?.top ?? 0) - camera.y) / camera.zoom,
   };
 }
 
@@ -305,12 +606,23 @@ export function snapHalfGrid(wx: number, wy: number): Point {
 }
 
 export function snapToGrid(token: Token): void {
-  token.x =
-    Math.floor((token.x - grid.offsetX) / grid.size) * grid.size +
-    grid.offsetX +
-    grid.size / 2;
-  token.y =
-    Math.floor((token.y - grid.offsetY) / grid.size) * grid.size +
-    grid.offsetY +
-    grid.size / 2;
+  const r = token.size ?? getTokenRadius();
+  const squares = Math.max(1, Math.round((r * 2) / grid.size));
+  if (squares % 2 === 0) {
+    token.x =
+      Math.round((token.x - grid.offsetX) / grid.size) * grid.size +
+      grid.offsetX;
+    token.y =
+      Math.round((token.y - grid.offsetY) / grid.size) * grid.size +
+      grid.offsetY;
+  } else {
+    token.x =
+      Math.floor((token.x - grid.offsetX) / grid.size) * grid.size +
+      grid.offsetX +
+      grid.size / 2;
+    token.y =
+      Math.floor((token.y - grid.offsetY) / grid.size) * grid.size +
+      grid.offsetY +
+      grid.size / 2;
+  }
 }

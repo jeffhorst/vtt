@@ -6,12 +6,19 @@ import { db, recordAuditLog } from './db.js';
 export interface ServerToken {
   id: number;
   ownerId: number | null;
+  controlledBy?: number[] | null;
   characterId?: number | null;
   x: number;
   y: number;
   color: string;
   label: string;
   size?: number;
+  vision?: string | null;
+  hidden?: boolean;
+  avatarUrl?: string | null;
+  avatarX?: number;
+  avatarY?: number;
+  avatarZoom?: number;
   version: number;
   lockUserId?: number;
   lockExpiresAt?: number;
@@ -24,6 +31,9 @@ export interface ServerWall {
   y1: number;
   x2: number;
   y2: number;
+  mx?: number | null;
+  my?: number | null;
+  groupId?: string | null;
   open: boolean;
   secret: boolean;
   revealed: boolean;
@@ -49,12 +59,13 @@ export interface ServerSceneState {
   };
   camera: { x: number; y: number; zoom: number };
   fog: { enabled: boolean; peek: boolean; brushSize: number };
-  los: { enabled: boolean; peek: boolean };
+  los: { enabled: boolean; peek: boolean; wallSnap?: boolean };
   lighting: { enabled: boolean; ambient: 'bright' | 'normal' | 'dim' | 'darkness' };
   tokens: ServerToken[];
   walls: ServerWall[];
   paintObjects: unknown[];
   lights: unknown[];
+  automations: unknown[];
 }
 
 export type SyncDeltaOp =
@@ -68,14 +79,37 @@ export type SyncDeltaOp =
     }
   | { type: 'token:add'; token: ServerToken }
   | { type: 'token:color'; id: number; color: string; version: number }
+  | { type: 'token:rename'; id: number; label: string; version: number }
+  | { type: 'token:vision'; id: number; vision: string | null; version: number }
+  | { type: 'token:hidden'; id: number; hidden: boolean; version: number }
+  | {
+      type: 'token:control';
+      id: number;
+      controlledBy: number[] | null;
+      version: number;
+    }
+  | {
+      type: 'token:avatar';
+      id: number;
+      avatarUrl: string | null;
+      avatarX?: number;
+      avatarY?: number;
+      avatarZoom?: number;
+      version: number;
+    }
   | { type: 'token:delete'; id: number }
   | { type: 'wall:add'; wall: ServerWall }
+  | { type: 'wall:add-many'; walls: ServerWall[] }
   | { type: 'wall:update'; wall: ServerWall }
+  | { type: 'wall:update-many'; walls: ServerWall[] }
   | { type: 'wall:delete'; id: number }
+  | { type: 'wall:delete-many'; ids: number[] }
   | { type: 'wall:clear' }
   | { type: 'door:toggle'; id: number; open: boolean; version: number }
   | { type: 'paint:sync'; paintObjects: unknown[] }
   | { type: 'lights:sync'; lights: unknown[] }
+  | { type: 'automations:sync'; automations: unknown[] }
+  | { type: 'automation:event'; payload: Record<string, unknown> }
   | {
       type: 'lighting:update';
       lighting: { enabled: boolean; ambient: 'bright' | 'normal' | 'dim' | 'darkness' };
@@ -94,6 +128,20 @@ export type SyncDeltaOp =
         rollResult: string | null;
         createdAt: string;
       };
+    }
+  | { type: 'chat:cleared' }
+  | { type: 'codex:updated' }
+  | { type: 'handout:updated' }
+  | { type: 'automation-assets:updated' }
+  | {
+      type: 'handout:launch';
+      handoutId: number;
+      x?: number;
+      y?: number;
+    }
+  | {
+      type: 'handout:close';
+      handoutId: number;
     };
 
 interface LoggedDelta {
@@ -159,14 +207,14 @@ export function loadSceneFromDb(
 
   const query = sceneId
     ? `SELECT id, campaign_id, name, version, grid_json, camera_json, fog_json, los_json,
-              paint_objects_json, lighting_json, lights_json,
+              paint_objects_json, lighting_json, lights_json, automations_json,
               (map_blob IS NOT NULL) AS has_map,
               (fog_blob IS NOT NULL) AS has_fog,
               (paint_blob IS NOT NULL) AS has_paint,
               updated_at
        FROM scenes WHERE campaign_id = ? AND id = ? LIMIT 1`
     : `SELECT id, campaign_id, name, version, grid_json, camera_json, fog_json, los_json,
-              paint_objects_json, lighting_json, lights_json,
+              paint_objects_json, lighting_json, lights_json, automations_json,
               (map_blob IS NOT NULL) AS has_map,
               (fog_blob IS NOT NULL) AS has_fog,
               (paint_blob IS NOT NULL) AS has_paint,
@@ -188,6 +236,7 @@ export function loadSceneFromDb(
         paint_objects_json: string;
         lighting_json: string;
         lights_json: string;
+        automations_json: string;
         has_map: number;
         has_fog: number;
         has_paint: number;
@@ -199,7 +248,7 @@ export function loadSceneFromDb(
     row = db
       .prepare(
         `SELECT id, campaign_id, name, version, grid_json, camera_json, fog_json, los_json,
-                paint_objects_json, lighting_json, lights_json,
+                paint_objects_json, lighting_json, lights_json, automations_json,
                 (map_blob IS NOT NULL) AS has_map,
                 (fog_blob IS NOT NULL) AS has_fog,
                 (paint_blob IS NOT NULL) AS has_paint,
@@ -214,35 +263,54 @@ export function loadSceneFromDb(
   const tokens = (
     db
       .prepare(
-        'SELECT id, owner_id, character_id, x, y, color, label, size, version FROM tokens WHERE scene_id = ? ORDER BY id ASC'
+        'SELECT id, owner_id, controlled_by_json, character_id, x, y, color, label, size, vision, hidden, avatar_url, avatar_x, avatar_y, avatar_zoom, version FROM tokens WHERE scene_id = ? ORDER BY id ASC'
       )
       .all(row.id) as Array<{
       id: number;
       owner_id: number | null;
+      controlled_by_json: string | null;
       character_id: number | null;
       x: number;
       y: number;
       color: string;
       label: string;
       size: number | null;
+      vision: string | null;
+      hidden: number | null;
+      avatar_url: string | null;
+      avatar_x: number | null;
+      avatar_y: number | null;
+      avatar_zoom: number | null;
       version: number;
     }>
-  ).map((t) => ({
-    id: t.id,
-    ownerId: t.owner_id,
-    characterId: t.character_id,
-    x: t.x,
-    y: t.y,
-    color: t.color,
-    label: t.label,
-    ...(t.size ? { size: t.size } : {}),
-    version: t.version || 1,
-  }));
+  ).map((t) => {
+    const controlledBy = parseControlledByJson(t.controlled_by_json);
+    return {
+      id: t.id,
+      ownerId: t.owner_id,
+      ...(controlledBy !== null ? { controlledBy } : {}),
+      characterId: t.character_id,
+      x: t.x,
+      y: t.y,
+      color: t.color,
+      label: t.label,
+      ...(t.size ? { size: t.size } : {}),
+      ...(t.vision ? { vision: t.vision } : {}),
+      ...(t.hidden ? { hidden: Boolean(t.hidden) } : {}),
+      ...(t.avatar_url ? { avatarUrl: t.avatar_url } : {}),
+      ...(typeof t.avatar_x === 'number' ? { avatarX: t.avatar_x } : {}),
+      ...(typeof t.avatar_y === 'number' ? { avatarY: t.avatar_y } : {}),
+      ...(typeof t.avatar_zoom === 'number'
+        ? { avatarZoom: t.avatar_zoom }
+        : {}),
+      version: t.version || 1,
+    };
+  });
 
   const walls = (
     db
       .prepare(
-        'SELECT id, type, x1, y1, x2, y2, open, secret, revealed, version FROM walls WHERE scene_id = ? ORDER BY id ASC'
+        'SELECT id, type, x1, y1, x2, y2, mx, my, group_id, open, secret, revealed, version FROM walls WHERE scene_id = ? ORDER BY id ASC'
       )
       .all(row.id) as Array<{
       id: number;
@@ -251,23 +319,32 @@ export function loadSceneFromDb(
       y1: number;
       x2: number;
       y2: number;
+      mx: number | null;
+      my: number | null;
+      group_id: string | null;
       open: number;
       secret: number;
       revealed: number;
       version: number;
     }>
-  ).map((w) => ({
-    id: w.id,
-    type: w.type === 'door' ? ('door' as const) : ('wall' as const),
-    x1: w.x1,
-    y1: w.y1,
-    x2: w.x2,
-    y2: w.y2,
-    open: Boolean(w.open),
-    secret: Boolean(w.secret),
-    revealed: Boolean(w.revealed),
-    version: w.version || 1,
-  }));
+  ).map((w) => {
+    const wType = w.type === 'door' ? ('door' as const) : ('wall' as const);
+    return {
+      id: w.id,
+      type: wType,
+      x1: w.x1,
+      y1: w.y1,
+      x2: w.x2,
+      y2: w.y2,
+      mx: typeof w.mx === 'number' ? w.mx : null,
+      my: typeof w.my === 'number' ? w.my : null,
+      groupId: wType === 'wall' ? w.group_id ?? null : null,
+      open: Boolean(w.open),
+      secret: Boolean(w.secret),
+      revealed: Boolean(w.revealed),
+      version: w.version || 1,
+    };
+  });
 
   rt.activeScene = {
     id: row.id,
@@ -289,6 +366,7 @@ export function loadSceneFromDb(
     walls,
     paintObjects: JSON.parse(row.paint_objects_json || '[]') as unknown[],
     lights: JSON.parse(row.lights_json || '[]') as unknown[],
+    automations: JSON.parse(row.automations_json || '[]') as unknown[],
   };
 
   rt.currentSeq = Math.max(rt.currentSeq, rt.activeScene.version);
@@ -365,6 +443,7 @@ export function flushAuthoritativeStateNow(campaignId?: number): void {
         `UPDATE scenes
          SET grid_json = ?, camera_json = ?, fog_json = ?, los_json = ?,
              paint_objects_json = ?, lighting_json = ?, lights_json = ?,
+             automations_json = ?,
              version = ?, updated_at = ?
          WHERE id = ?`
       ).run(
@@ -375,6 +454,7 @@ export function flushAuthoritativeStateNow(campaignId?: number): void {
         JSON.stringify(scene.paintObjects),
         JSON.stringify(scene.lighting),
         JSON.stringify(scene.lights),
+        JSON.stringify(scene.automations),
         scene.version,
         now,
         scene.id
@@ -383,19 +463,28 @@ export function flushAuthoritativeStateNow(campaignId?: number): void {
       if (rt.dirtyTokens) {
         db.prepare('DELETE FROM tokens WHERE scene_id = ?').run(scene.id);
         const ins = db.prepare(
-          'INSERT INTO tokens (id, scene_id, owner_id, character_id, x, y, color, label, size, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+          'INSERT INTO tokens (id, scene_id, owner_id, controlled_by_json, character_id, x, y, color, label, size, vision, hidden, avatar_url, avatar_x, avatar_y, avatar_zoom, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
         );
         for (const t of scene.tokens) {
           ins.run(
             t.id,
             scene.id,
             t.ownerId,
+            t.controlledBy !== undefined && t.controlledBy !== null
+              ? JSON.stringify(t.controlledBy)
+              : null,
             t.characterId ?? null,
             t.x,
             t.y,
             t.color,
             t.label,
             t.size ?? null,
+            t.vision ?? null,
+            t.hidden ? 1 : 0,
+            t.avatarUrl ?? null,
+            t.avatarX ?? null,
+            t.avatarY ?? null,
+            t.avatarZoom ?? null,
             t.version
           );
         }
@@ -404,7 +493,7 @@ export function flushAuthoritativeStateNow(campaignId?: number): void {
       if (rt.dirtyWalls) {
         db.prepare('DELETE FROM walls WHERE scene_id = ?').run(scene.id);
         const ins = db.prepare(
-          'INSERT INTO walls (id, scene_id, type, x1, y1, x2, y2, open, secret, revealed, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+          'INSERT INTO walls (id, scene_id, type, x1, y1, x2, y2, mx, my, group_id, open, secret, revealed, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
         );
         for (const w of scene.walls) {
           ins.run(
@@ -415,6 +504,9 @@ export function flushAuthoritativeStateNow(campaignId?: number): void {
             w.y1,
             w.x2,
             w.y2,
+            typeof w.mx === 'number' ? w.mx : null,
+            typeof w.my === 'number' ? w.my : null,
+            w.type === 'wall' && w.groupId ? w.groupId : null,
             w.open ? 1 : 0,
             w.secret ? 1 : 0,
             w.revealed ? 1 : 0,
@@ -492,6 +584,15 @@ export function broadcastDelta(
     );
   }
 
+  if (excludeWs && excludeWs.readyState === WebSocket.OPEN) {
+    excludeWs.send(
+      JSON.stringify({
+        type: 'sync:ack',
+        seq: rt.currentSeq,
+      })
+    );
+  }
+
   scheduleAuthoritativeFlush(rt);
   return rt.currentSeq;
 }
@@ -549,6 +650,79 @@ export function markBlobUpdated(
 
 function isFiniteCoord(n: unknown): n is number {
   return typeof n === 'number' && Number.isFinite(n) && Math.abs(n) <= 100000;
+}
+
+function parseControlledByJson(raw: string | null | undefined): number[] | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return normalizeControlledBy(parsed);
+  } catch {
+    return null;
+  }
+}
+
+function normalizeControlledBy(raw: unknown): number[] | null {
+  if (raw === null || raw === undefined) return null;
+  if (!Array.isArray(raw)) return null;
+  const out: number[] = [];
+  const seen = new Set<number>();
+  for (const item of raw) {
+    const n = Number(item);
+    if (Number.isInteger(n) && n > 0 && !seen.has(n)) {
+      seen.add(n);
+      out.push(n);
+      if (out.length >= 64) break;
+    }
+  }
+  return out;
+}
+
+function canUserControlServerToken(
+  user: AuthUser,
+  token: ServerToken
+): boolean {
+  if (user.role === 'gm' || user.isAdmin) return true;
+  if (Array.isArray(token.controlledBy)) {
+    return token.controlledBy.includes(user.id);
+  }
+  if (token.ownerId === user.id) return true;
+  if (token.characterId !== null && token.characterId !== undefined) {
+    const row = db
+      .prepare('SELECT category FROM characters WHERE id = ?')
+      .get(token.characterId) as { category: string } | undefined;
+    if (row) {
+      return row.category === 'pc';
+    }
+  }
+  return !token.hidden;
+}
+
+export function doesUserControlCharacterToken(
+  user: AuthUser,
+  characterId: number
+): boolean {
+  if (user.role === 'gm' || user.isAdmin) return true;
+  if (user.campaignId) {
+    const scene = getAuthoritativeScene(user.campaignId);
+    if (
+      scene?.tokens.some(
+        (t) => t.characterId === characterId && canUserControlServerToken(user, t)
+      )
+    ) {
+      return true;
+    }
+  }
+  const rows = db
+    .prepare(
+      'SELECT controlled_by_json FROM tokens WHERE character_id = ? AND controlled_by_json IS NOT NULL'
+    )
+    .all(characterId) as Array<{ controlled_by_json: string | null }>;
+  for (const row of rows) {
+    const list = parseControlledByJson(row.controlled_by_json);
+    if (list && list.includes(user.id)) return true;
+  }
+  return false;
 }
 
 function handleClientAction(
@@ -628,7 +802,7 @@ function handleClientAction(
       return;
     }
 
-    if (!isGm && token.ownerId !== null && token.ownerId !== user.id) {
+    if (!canUserControlServerToken(user, token)) {
       sendError('FORBIDDEN', 'You do not have permission to move this token');
       client.ws.send(
         JSON.stringify({
@@ -669,7 +843,7 @@ function handleClientAction(
     token.x = x;
     token.y = y;
     if (typeof msg.size === 'number' && Number.isFinite(msg.size)) {
-      token.size = Math.min(256, Math.max(6, msg.size));
+      token.size = Math.min(1024, Math.max(6, msg.size));
     }
     if (dragging) {
       token.lockUserId = user.id;
@@ -719,7 +893,7 @@ function handleClientAction(
       sendError('NOT_FOUND', 'Token not found');
       return;
     }
-    if (!isGm && token.ownerId !== user.id) {
+    if (!canUserControlServerToken(user, token)) {
       sendError('FORBIDDEN', 'You do not have permission to recolor this token');
       return;
     }
@@ -748,6 +922,152 @@ function handleClientAction(
     return;
   }
 
+  if (action === 'token:rename') {
+    const id = Number(msg.id);
+    const label = String(msg.label ?? '').trim().slice(0, 32);
+    if (!label) {
+      sendError('INVALID_INPUT', 'Token label cannot be empty');
+      return;
+    }
+    const token = scene.tokens.find((t) => t.id === id);
+    if (!token) {
+      sendError('NOT_FOUND', 'Token not found');
+      return;
+    }
+    if (!canUserControlServerToken(user, token)) {
+      sendError('FORBIDDEN', 'You do not have permission to rename this token');
+      return;
+    }
+    token.label = label;
+    token.version++;
+    rt.dirtyTokens = true;
+    const seq = broadcastDelta(
+      campaignId,
+      {
+        type: 'token:rename',
+        id: token.id,
+        label: token.label,
+        version: token.version,
+      },
+      user.id,
+      client.ws
+    );
+    client.ws.send(
+      JSON.stringify({
+        type: 'sync:ack',
+        reqId: clientReqId,
+        seq,
+        version: token.version,
+      })
+    );
+    return;
+  }
+
+  if (action === 'token:vision') {
+    const id = Number(msg.id);
+    const rawVision =
+      typeof msg.vision === 'string' ? msg.vision.trim().toLowerCase() : 'auto';
+    const nextVision =
+      rawVision === 'normal' ||
+      rawVision === 'low-light' ||
+      rawVision === 'darkvision'
+        ? rawVision
+        : null;
+    const token = scene.tokens.find((t) => t.id === id);
+    if (!token) {
+      sendError('NOT_FOUND', 'Token not found');
+      return;
+    }
+    if (!canUserControlServerToken(user, token)) {
+      sendError('FORBIDDEN', 'You do not have permission to edit this token');
+      return;
+    }
+    token.vision = nextVision;
+    token.version++;
+    rt.dirtyTokens = true;
+    const seq = broadcastDelta(
+      campaignId,
+      {
+        type: 'token:vision',
+        id: token.id,
+        vision: nextVision,
+        version: token.version,
+      },
+      user.id,
+      client.ws
+    );
+    client.ws.send(
+      JSON.stringify({
+        type: 'sync:ack',
+        reqId: clientReqId,
+        seq,
+        version: token.version,
+      })
+    );
+    return;
+  }
+
+  if (action === 'token:avatar') {
+    const id = Number(msg.id);
+    const avatarUrl =
+      typeof msg.avatarUrl === 'string' && msg.avatarUrl.trim()
+        ? msg.avatarUrl.trim().slice(0, 500)
+        : null;
+    const avatarX =
+      typeof msg.avatarX === 'number' && Number.isFinite(msg.avatarX)
+        ? Math.max(0, Math.min(1, msg.avatarX))
+        : undefined;
+    const avatarY =
+      typeof msg.avatarY === 'number' && Number.isFinite(msg.avatarY)
+        ? Math.max(0, Math.min(1, msg.avatarY))
+        : undefined;
+    const avatarZoom =
+      typeof msg.avatarZoom === 'number' && Number.isFinite(msg.avatarZoom)
+        ? Math.max(0.5, Math.min(4, msg.avatarZoom))
+        : undefined;
+
+    const token = scene.tokens.find((t) => t.id === id);
+    if (!token) {
+      sendError('NOT_FOUND', 'Token not found');
+      return;
+    }
+    if (!canUserControlServerToken(user, token)) {
+      sendError('FORBIDDEN', 'You do not have permission to edit this token');
+      return;
+    }
+    token.avatarUrl = avatarUrl;
+    if (avatarX !== undefined) token.avatarX = avatarX;
+    if (avatarY !== undefined) token.avatarY = avatarY;
+    if (avatarZoom !== undefined) token.avatarZoom = avatarZoom;
+    token.version++;
+    rt.dirtyTokens = true;
+    const seq = broadcastDelta(
+      campaignId,
+      {
+        type: 'token:avatar',
+        id: token.id,
+        avatarUrl: token.avatarUrl ?? null,
+        ...(token.avatarX !== undefined ? { avatarX: token.avatarX } : {}),
+        ...(token.avatarY !== undefined ? { avatarY: token.avatarY } : {}),
+        ...(token.avatarZoom !== undefined
+          ? { avatarZoom: token.avatarZoom }
+          : {}),
+        version: token.version,
+      },
+      user.id,
+      client.ws
+    );
+    client.ws.send(
+      JSON.stringify({
+        type: 'sync:ack',
+        reqId: clientReqId,
+        seq,
+        version: token.version,
+      })
+    );
+    return;
+  }
+
   if (action === 'token:add') {
     const x = msg.x;
     const y = msg.y;
@@ -759,37 +1079,73 @@ function handleClientAction(
         : null;
     const size =
       typeof msg.size === 'number' && Number.isFinite(msg.size)
-        ? Math.min(256, Math.max(8, msg.size))
+        ? Math.min(1024, Math.max(8, msg.size))
+        : undefined;
+    const avatarUrl =
+      typeof msg.avatarUrl === 'string' && msg.avatarUrl.trim()
+        ? msg.avatarUrl.trim().slice(0, 500)
+        : null;
+    const avatarX =
+      typeof msg.avatarX === 'number' && Number.isFinite(msg.avatarX)
+        ? Math.max(0, Math.min(1, msg.avatarX))
+        : undefined;
+    const avatarY =
+      typeof msg.avatarY === 'number' && Number.isFinite(msg.avatarY)
+        ? Math.max(0, Math.min(1, msg.avatarY))
+        : undefined;
+    const avatarZoom =
+      typeof msg.avatarZoom === 'number' && Number.isFinite(msg.avatarZoom)
+        ? Math.max(0.5, Math.min(4, msg.avatarZoom))
         : undefined;
     if (!isFiniteCoord(x) || !isFiniteCoord(y)) {
       sendError('INVALID_INPUT', 'Invalid token coordinates');
       return;
     }
 
+    let tokenOwnerId: number | null = isGm ? null : user.id;
+    if (isGm && characterId !== null) {
+      const charRow = db
+        .prepare('SELECT owner_id, category FROM characters WHERE id = ?')
+        .get(characterId) as
+        | { owner_id: number | null; category: string }
+        | undefined;
+      if (charRow && charRow.category === 'pc' && charRow.owner_id !== null) {
+        tokenOwnerId = charRow.owner_id;
+      }
+    }
+
     const ins = db
       .prepare(
-        'INSERT INTO tokens (scene_id, owner_id, character_id, x, y, color, label, size, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)'
+        'INSERT INTO tokens (scene_id, owner_id, character_id, x, y, color, label, size, avatar_url, avatar_x, avatar_y, avatar_zoom, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)'
       )
       .run(
         scene.id,
-        isGm ? null : user.id,
+        tokenOwnerId,
         characterId,
         x,
         y,
         color,
         label,
-        size ?? null
+        size ?? null,
+        avatarUrl,
+        avatarX ?? null,
+        avatarY ?? null,
+        avatarZoom ?? null
       );
 
     const newToken: ServerToken = {
       id: Number(ins.lastInsertRowid),
-      ownerId: isGm ? null : user.id,
+      ownerId: tokenOwnerId,
       characterId,
       x,
       y,
       color,
       label,
       ...(size ? { size } : {}),
+      ...(avatarUrl ? { avatarUrl } : {}),
+      ...(avatarX !== undefined ? { avatarX } : {}),
+      ...(avatarY !== undefined ? { avatarY } : {}),
+      ...(avatarZoom !== undefined ? { avatarZoom } : {}),
       version: 1,
     };
     scene.tokens.push(newToken);
@@ -802,7 +1158,7 @@ function handleClientAction(
     const idx = scene.tokens.findIndex((t) => t.id === id);
     if (idx === -1) return;
     const token = scene.tokens[idx];
-    if (!isGm && token.ownerId !== user.id) {
+    if (!canUserControlServerToken(user, token)) {
       sendError('FORBIDDEN', 'Only GMs or the token owner can delete this token');
       return;
     }
@@ -868,6 +1224,143 @@ function handleClientAction(
     return;
   }
 
+  if (action === 'token:hidden') {
+    if (!isGm) {
+      sendError('FORBIDDEN', 'Only GM can hide or reveal tokens');
+      return;
+    }
+    const id = Number(msg.id);
+    const hidden = Boolean(msg.hidden);
+    const token = scene.tokens.find((t) => t.id === id);
+    if (!token) return;
+    token.hidden = hidden;
+    token.version++;
+    rt.dirtyTokens = true;
+    broadcastDelta(
+      campaignId,
+      {
+        type: 'token:hidden',
+        id: token.id,
+        hidden,
+        version: token.version,
+      },
+      user.id,
+      client.ws
+    );
+    return;
+  }
+
+  if (action === 'token:control') {
+    if (!isGm && !user.isAdmin) {
+      sendError('FORBIDDEN', 'Only GM can assign token control');
+      return;
+    }
+    const id = Number(msg.id);
+    const token = scene.tokens.find((t) => t.id === id);
+    if (!token) {
+      sendError('NOT_FOUND', 'Token not found');
+      return;
+    }
+    const controlledBy = normalizeControlledBy(msg.controlledBy);
+    if (controlledBy === null) {
+      delete token.controlledBy;
+    } else {
+      token.controlledBy = controlledBy;
+    }
+    token.version++;
+    rt.dirtyTokens = true;
+    const seq = broadcastDelta(
+      campaignId,
+      {
+        type: 'token:control',
+        id: token.id,
+        controlledBy,
+        version: token.version,
+      },
+      user.id,
+      client.ws
+    );
+    client.ws.send(
+      JSON.stringify({
+        type: 'sync:ack',
+        reqId: clientReqId,
+        seq,
+        version: token.version,
+      })
+    );
+    return;
+  }
+
+  if (action === 'automations:sync') {
+    const list = msg.automations;
+    if (!Array.isArray(list)) return;
+    scene.automations = list.slice(0, 500);
+    rt.dirtyMeta = true;
+    broadcastDelta(
+      campaignId,
+      { type: 'automations:sync', automations: scene.automations },
+      user.id,
+      client.ws
+    );
+    return;
+  }
+
+  if (action === 'automation:event') {
+    const payload = (msg.payload ?? {}) as Record<string, unknown>;
+    const frame = JSON.stringify({
+      type: 'sync:delta',
+      seq: 0,
+      sceneId: scene.id,
+      actorId: user.id,
+      op: { type: 'automation:event', payload },
+    });
+    for (const c of clients) {
+      if (
+        c.campaignId !== campaignId ||
+        c.ws === client.ws ||
+        c.ws.readyState !== WebSocket.OPEN
+      ) {
+        continue;
+      }
+      c.ws.send(frame);
+    }
+    return;
+  }
+
+  if (action === 'handout:launch') {
+    if (!isGm) {
+      sendError('FORBIDDEN', 'Only GM can broadcast handout launches');
+      return;
+    }
+    const handoutId = Number(msg.handoutId);
+    if (!Number.isFinite(handoutId) || handoutId <= 0) return;
+    const x = typeof msg.x === 'number' && Number.isFinite(msg.x) ? msg.x : undefined;
+    const y = typeof msg.y === 'number' && Number.isFinite(msg.y) ? msg.y : undefined;
+    broadcastDelta(
+      campaignId,
+      { type: 'handout:launch', handoutId, ...(x !== undefined ? { x } : {}), ...(y !== undefined ? { y } : {}) },
+      user.id,
+      client.ws
+    );
+    return;
+  }
+
+  if (action === 'handout:close') {
+    if (!isGm) {
+      sendError('FORBIDDEN', 'Only GM can broadcast handout closes');
+      return;
+    }
+    const handoutId = Number(msg.handoutId);
+    if (!Number.isFinite(handoutId) || handoutId <= 0) return;
+    broadcastDelta(
+      campaignId,
+      { type: 'handout:close', handoutId },
+      user.id,
+      client.ws
+    );
+    return;
+  }
+
   if (action === 'lights:sync') {
     const list = msg.lights;
     if (!Array.isArray(list)) return;
@@ -925,8 +1418,14 @@ function handleClientAction(
     const y1 = msg.y1;
     const x2 = msg.x2;
     const y2 = msg.y2;
+    const mx = isFiniteCoord(msg.mx) ? msg.mx : null;
+    const my = isFiniteCoord(msg.my) ? msg.my : null;
     const wType = msg.wallType === 'door' ? 'door' : 'wall';
     const isSecret = wType === 'door' && Boolean(msg.secret);
+    const groupId =
+      wType === 'wall' && typeof msg.groupId === 'string' && msg.groupId.trim()
+        ? msg.groupId.trim().slice(0, 64)
+        : null;
     if (
       !isFiniteCoord(x1) ||
       !isFiniteCoord(y1) ||
@@ -939,9 +1438,9 @@ function handleClientAction(
 
     const ins = db
       .prepare(
-        'INSERT INTO walls (scene_id, type, x1, y1, x2, y2, open, secret, revealed, version) VALUES (?, ?, ?, ?, ?, ?, 0, ?, 0, 1)'
+        'INSERT INTO walls (scene_id, type, x1, y1, x2, y2, mx, my, group_id, open, secret, revealed, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, 1)'
       )
-      .run(scene.id, wType, x1, y1, x2, y2, isSecret ? 1 : 0);
+      .run(scene.id, wType, x1, y1, x2, y2, mx, my, groupId, isSecret ? 1 : 0);
 
     const newWall: ServerWall = {
       id: Number(ins.lastInsertRowid),
@@ -950,6 +1449,9 @@ function handleClientAction(
       y1,
       x2,
       y2,
+      mx,
+      my,
+      groupId,
       open: false,
       secret: isSecret,
       revealed: false,
@@ -960,6 +1462,83 @@ function handleClientAction(
     return;
   }
 
+  if (action === 'wall:add-many') {
+    const rawList = Array.isArray(msg.walls) ? msg.walls.slice(0, 200) : [];
+    if (rawList.length === 0) return;
+
+    const created: ServerWall[] = [];
+    const ins = db.prepare(
+      'INSERT INTO walls (scene_id, type, x1, y1, x2, y2, mx, my, group_id, open, secret, revealed, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, 1)'
+    );
+    db.exec('BEGIN');
+    try {
+      for (const item of rawList) {
+        const rec = (item ?? {}) as Record<string, unknown>;
+        const x1 = rec.x1;
+        const y1 = rec.y1;
+        const x2 = rec.x2;
+        const y2 = rec.y2;
+        if (
+          !isFiniteCoord(x1) ||
+          !isFiniteCoord(y1) ||
+          !isFiniteCoord(x2) ||
+          !isFiniteCoord(y2)
+        ) {
+          continue;
+        }
+        const mx = isFiniteCoord(rec.mx) ? rec.mx : null;
+        const my = isFiniteCoord(rec.my) ? rec.my : null;
+        const wType = rec.wallType === 'door' ? 'door' : 'wall';
+        const isSecret = wType === 'door' && Boolean(rec.secret);
+        const groupId =
+          wType === 'wall' &&
+          typeof rec.groupId === 'string' &&
+          rec.groupId.trim()
+            ? rec.groupId.trim().slice(0, 64)
+            : null;
+        const res = ins.run(
+          scene.id,
+          wType,
+          x1,
+          y1,
+          x2,
+          y2,
+          mx,
+          my,
+          groupId,
+          isSecret ? 1 : 0
+        );
+        const w: ServerWall = {
+          id: Number(res.lastInsertRowid),
+          type: wType,
+          x1,
+          y1,
+          x2,
+          y2,
+          mx,
+          my,
+          groupId,
+          open: false,
+          secret: isSecret,
+          revealed: false,
+          version: 1,
+        };
+        scene.walls.push(w);
+        created.push(w);
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      console.warn('wall:add-many failed:', err);
+      return;
+    }
+
+    if (created.length > 0) {
+      broadcastDelta(campaignId, { type: 'wall:add-many', walls: created }, user.id);
+    }
+    return;
+  }
+
   if (action === 'wall:delete') {
     const id = Number(msg.id);
     const idx = scene.walls.findIndex((w) => w.id === id);
@@ -967,6 +1546,30 @@ function handleClientAction(
     scene.walls.splice(idx, 1);
     rt.dirtyWalls = true;
     broadcastDelta(campaignId, { type: 'wall:delete', id }, user.id);
+    return;
+  }
+
+  if (action === 'wall:delete-many') {
+    const rawIds = Array.isArray(msg.ids) ? msg.ids : [];
+    const idSet = new Set(
+      rawIds.map((v) => Number(v)).filter((n) => Number.isFinite(n))
+    );
+    if (idSet.size === 0) return;
+    const removed: number[] = [];
+    for (let i = scene.walls.length - 1; i >= 0; i--) {
+      if (idSet.has(scene.walls[i].id)) {
+        removed.push(scene.walls[i].id);
+        scene.walls.splice(i, 1);
+      }
+    }
+    if (removed.length > 0) {
+      rt.dirtyWalls = true;
+      broadcastDelta(
+        campaignId,
+        { type: 'wall:delete-many', ids: removed },
+        user.id
+      );
+    }
     return;
   }
 
@@ -987,6 +1590,20 @@ function handleClientAction(
     wall.y1 = msg.y1;
     wall.x2 = msg.x2;
     wall.y2 = msg.y2;
+    if ('mx' in msg) {
+      wall.mx = isFiniteCoord(msg.mx) ? msg.mx : null;
+    }
+    if ('my' in msg) {
+      wall.my = isFiniteCoord(msg.my) ? msg.my : null;
+    }
+    if ('groupId' in msg) {
+      wall.groupId =
+        wall.type === 'wall' &&
+        typeof msg.groupId === 'string' &&
+        msg.groupId.trim()
+          ? msg.groupId.trim().slice(0, 64)
+          : null;
+    }
     if (typeof msg.revealed === 'boolean') {
       wall.revealed = msg.revealed;
     }
@@ -996,6 +1613,62 @@ function handleClientAction(
     wall.version++;
     rt.dirtyWalls = true;
     broadcastDelta(campaignId, { type: 'wall:update', wall: { ...wall } }, user.id, client.ws);
+    return;
+  }
+
+  if (action === 'wall:update-many') {
+    const rawList = Array.isArray(msg.walls) ? msg.walls.slice(0, 500) : [];
+    if (rawList.length === 0) return;
+    const updated: ServerWall[] = [];
+    for (const item of rawList) {
+      const rec = (item ?? {}) as Record<string, unknown>;
+      const id = Number(rec.id);
+      const wall = scene.walls.find((w) => w.id === id);
+      if (!wall) continue;
+      if (
+        !isFiniteCoord(rec.x1) ||
+        !isFiniteCoord(rec.y1) ||
+        !isFiniteCoord(rec.x2) ||
+        !isFiniteCoord(rec.y2)
+      ) {
+        continue;
+      }
+      wall.x1 = rec.x1;
+      wall.y1 = rec.y1;
+      wall.x2 = rec.x2;
+      wall.y2 = rec.y2;
+      if ('mx' in rec) {
+        wall.mx = isFiniteCoord(rec.mx) ? rec.mx : null;
+      }
+      if ('my' in rec) {
+        wall.my = isFiniteCoord(rec.my) ? rec.my : null;
+      }
+      if ('groupId' in rec) {
+        wall.groupId =
+          wall.type === 'wall' &&
+          typeof rec.groupId === 'string' &&
+          rec.groupId.trim()
+            ? rec.groupId.trim().slice(0, 64)
+            : null;
+      }
+      if (typeof rec.revealed === 'boolean') {
+        wall.revealed = rec.revealed;
+      }
+      if (typeof rec.open === 'boolean') {
+        wall.open = rec.open;
+      }
+      wall.version++;
+      updated.push({ ...wall });
+    }
+    if (updated.length > 0) {
+      rt.dirtyWalls = true;
+      broadcastDelta(
+        campaignId,
+        { type: 'wall:update-many', walls: updated },
+        user.id,
+        client.ws
+      );
+    }
     return;
   }
 
@@ -1063,6 +1736,7 @@ function handleClientAction(
     if (!l) return;
     if (typeof l.enabled === 'boolean') scene.los.enabled = l.enabled;
     if (typeof l.peek === 'boolean') scene.los.peek = l.peek;
+    if (typeof l.wallSnap === 'boolean') scene.los.wallSnap = l.wallSnap;
     rt.dirtyMeta = true;
     broadcastDelta(
       campaignId,
@@ -1085,15 +1759,42 @@ export function attachRealtimeServer(server: HttpServer): WebSocketServer {
     }
 
     const user = getSessionUser(request);
-    if (
-      !user ||
-      !user.isActive ||
-      user.campaignId === null ||
-      user.membershipStatus !== 'active'
-    ) {
+    if (!user || !user.isActive) {
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
       socket.destroy();
       return;
+    }
+
+    if (user.campaignId === null || user.membershipStatus !== 'active') {
+      // Fallback: resolve active campaign membership (or default campaign for admin) if session campaign_id was cleared
+      const fallbackCamp = user.isAdmin
+        ? (db
+            .prepare(
+              `SELECT id AS campaignId, 'gm' AS role
+               FROM campaigns
+               ORDER BY CASE WHEN name = 'White Plume Mountain' THEN 0 ELSE 1 END, id ASC
+               LIMIT 1`
+            )
+            .get() as { campaignId: number; role: UserRole } | undefined)
+        : (db
+            .prepare(
+              `SELECT campaign_id AS campaignId, role
+               FROM campaign_members
+               WHERE user_id = ? AND status = 'active'
+               ORDER BY campaign_id DESC
+               LIMIT 1`
+            )
+            .get(user.id) as { campaignId: number; role: UserRole } | undefined);
+
+      if (!fallbackCamp) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+
+      user.campaignId = fallbackCamp.campaignId;
+      user.role = user.isAdmin ? 'gm' : fallbackCamp.role;
+      user.membershipStatus = 'active';
     }
 
     wss.handleUpgrade(request, socket, head, (ws) => {

@@ -77,8 +77,14 @@ function foldPhase(
 export function detectGrid(
   img: HTMLImageElement | HTMLVideoElement
 ): GridDetectionResult | null {
-  const w = img instanceof HTMLVideoElement ? img.videoWidth : img.width;
-  const h = img instanceof HTMLVideoElement ? img.videoHeight : img.height;
+  const w =
+    img instanceof HTMLVideoElement
+      ? img.videoWidth
+      : img.naturalWidth || img.width;
+  const h =
+    img instanceof HTMLVideoElement
+      ? img.videoHeight
+      : img.naturalHeight || img.height;
   if (w < 64 || h < 64) return null;
 
   const off = document.createElement('canvas');

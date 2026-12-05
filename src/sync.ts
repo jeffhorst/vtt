@@ -1,7 +1,10 @@
+import { handleIncomingAutomationEvent } from './automations/automationEngine';
 import { applySceneData, reloadSceneLayerBlob } from './persistence';
 import { draw, invalidateLosCache } from './renderer';
+import { normalizeLoadedWallGroups } from './wallTools';
 import {
   activeDrags,
+  automations,
   fog,
   grid,
   lighting,
@@ -19,8 +22,10 @@ import type {
   DiagonalRuleMode,
   LightSource,
   PaintObject,
+  SceneAutomation,
   SceneData,
   Token,
+  TokenVisionSetting,
   WallSegment,
 } from './types';
 
@@ -29,6 +34,12 @@ export type SyncConnectionState = 'disconnected' | 'connecting' | 'connected';
 interface SyncCallbacks {
   onUiSync: () => void;
   onChatMessage?: (msg: ChatMessage) => void;
+  onChatCleared?: () => void;
+  onCodexUpdated?: () => void;
+  onHandoutsUpdated?: () => void;
+  onAutomationAssetsUpdated?: () => void;
+  onHandoutLaunched?: (handoutId: number, x?: number, y?: number) => void;
+  onHandoutClosed?: (handoutId: number) => void;
   onRulesChanged?: () => void;
   onCharactersChanged?: () => void;
   onStatusChange?: (status: SyncConnectionState) => void;
@@ -46,13 +57,37 @@ export function initRealtimeSync(cb: SyncCallbacks): void {
   callbacks = cb;
 }
 
-export function connectRealtimeSync(): void {
+function sendHelloIfOpen(socket: WebSocket): void {
+  if (socket.readyState !== WebSocket.OPEN) return;
+  socket.send(
+    JSON.stringify({
+      action: 'sync:hello',
+      sceneId: runtime.activeSceneId ?? 0,
+      lastSeq,
+    })
+  );
+}
+
+export function connectRealtimeSync(forceReconnect = false): void {
   shouldConnect = true;
-  if (
-    ws &&
-    (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)
-  ) {
-    return;
+  if (forceReconnect && ws) {
+    try {
+      ws.close();
+    } catch {
+      // ignore close errors
+    }
+    ws = null;
+  }
+
+  if (ws) {
+    if (ws.readyState === WebSocket.OPEN) {
+      callbacks.onStatusChange?.('connected');
+      sendHelloIfOpen(ws);
+      return;
+    }
+    if (ws.readyState === WebSocket.CONNECTING) {
+      return;
+    }
   }
 
   if (reconnectTimer) {
@@ -62,7 +97,13 @@ export function connectRealtimeSync(): void {
 
   callbacks.onStatusChange?.('connecting');
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const socket = new WebSocket(`${proto}//${window.location.host}/api/ws`);
+  // Use same-origin proxy first; if on Vite dev port 5173 and proxy fails, alternate with direct port 3001
+  const useDirectFallback =
+    window.location.port === '5173' && reconnectAttempts % 2 === 1;
+  const wsHost = useDirectFallback
+    ? `${window.location.hostname}:3001`
+    : window.location.host;
+  const socket = new WebSocket(`${proto}//${wsHost}/api/ws`);
   ws = socket;
 
   socket.addEventListener('open', () => {
@@ -70,13 +111,7 @@ export function connectRealtimeSync(): void {
     callbacks.onStatusChange?.('connected');
 
     // Request delta catch-up or full snapshot
-    socket.send(
-      JSON.stringify({
-        action: 'sync:hello',
-        sceneId: runtime.activeSceneId ?? 0,
-        lastSeq,
-      })
-    );
+    sendHelloIfOpen(socket);
 
     // Flush queued outbound mutations
     while (outboundQueue.length > 0 && socket.readyState === WebSocket.OPEN) {
@@ -99,10 +134,28 @@ export function connectRealtimeSync(): void {
     }
     callbacks.onStatusChange?.('disconnected');
     if (shouldConnect && runtime.currentUser) {
-      const delay = Math.min(5000, 500 * Math.pow(1.6, reconnectAttempts++));
+      const delay = Math.min(4000, 400 * Math.pow(1.5, reconnectAttempts++));
       reconnectTimer = setTimeout(() => {
         connectRealtimeSync();
       }, delay);
+    }
+  });
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('online', () => {
+    if (shouldConnect && runtime.currentUser) {
+      reconnectAttempts = 0;
+      connectRealtimeSync();
+    }
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (
+      document.visibilityState === 'visible' &&
+      shouldConnect &&
+      runtime.currentUser
+    ) {
+      connectRealtimeSync();
     }
   });
 }
@@ -158,7 +211,7 @@ export function sendTokenMoveDelta(
   );
 }
 
-function applyDeltaOp(op: Record<string, unknown>): void {
+function applyDeltaOp(op: Record<string, unknown>, actorId?: number): void {
   const type = op.type as string;
 
   if (type === 'token:move') {
@@ -171,9 +224,11 @@ function applyDeltaOp(op: Record<string, unknown>): void {
     if (token) {
       token.x = Number(op.x);
       token.y = Number(op.y);
+      const sizeChanged = typeof op.size === 'number' && op.size !== token.size;
       if (typeof op.size === 'number') token.size = op.size;
       token.version = Number(op.version ?? token.version ?? 1);
       invalidateLosCache();
+      if (sizeChanged) callbacks.onUiSync();
       draw();
     }
     return;
@@ -184,6 +239,81 @@ function applyDeltaOp(op: Record<string, unknown>): void {
     const token = tokens.find((t) => t.id === id);
     if (token && typeof op.color === 'string') {
       token.color = op.color;
+      token.version = Number(op.version ?? token.version ?? 1);
+      callbacks.onUiSync();
+      draw();
+    }
+    return;
+  }
+
+  if (type === 'token:rename') {
+    const id = Number(op.id);
+    const token = tokens.find((t) => t.id === id);
+    if (token && typeof op.label === 'string') {
+      token.label = op.label;
+      token.version = Number(op.version ?? token.version ?? 1);
+      callbacks.onUiSync();
+      draw();
+    }
+    return;
+  }
+
+  if (type === 'token:vision') {
+    const id = Number(op.id);
+    const token = tokens.find((t) => t.id === id);
+    if (token) {
+      token.vision =
+        typeof op.vision === 'string'
+          ? (op.vision as TokenVisionSetting)
+          : null;
+      token.version = Number(op.version ?? token.version ?? 1);
+      invalidateLosCache();
+      callbacks.onUiSync();
+      draw();
+    }
+    return;
+  }
+
+  if (type === 'token:hidden') {
+    const id = Number(op.id);
+    const token = tokens.find((t) => t.id === id);
+    if (token) {
+      token.hidden = Boolean(op.hidden);
+      token.version = Number(op.version ?? token.version ?? 1);
+      invalidateLosCache();
+      callbacks.onUiSync();
+      draw();
+    }
+    return;
+  }
+
+  if (type === 'token:control') {
+    const id = Number(op.id);
+    const token = tokens.find((t) => t.id === id);
+    if (token) {
+      if (Array.isArray(op.controlledBy)) {
+        token.controlledBy = op.controlledBy
+          .map((n) => Number(n))
+          .filter((n) => Number.isInteger(n) && n > 0);
+      } else {
+        delete token.controlledBy;
+      }
+      token.version = Number(op.version ?? token.version ?? 1);
+      invalidateLosCache();
+      callbacks.onUiSync();
+      draw();
+    }
+    return;
+  }
+
+  if (type === 'token:avatar') {
+    const id = Number(op.id);
+    const token = tokens.find((t) => t.id === id);
+    if (token) {
+      token.avatarUrl = typeof op.avatarUrl === 'string' ? op.avatarUrl : null;
+      if (typeof op.avatarX === 'number') token.avatarX = op.avatarX;
+      if (typeof op.avatarY === 'number') token.avatarY = op.avatarY;
+      if (typeof op.avatarZoom === 'number') token.avatarZoom = op.avatarZoom;
       token.version = Number(op.version ?? token.version ?? 1);
       callbacks.onUiSync();
       draw();
@@ -219,7 +349,27 @@ function applyDeltaOp(op: Record<string, unknown>): void {
     const incoming = op.wall as WallSegment;
     if (!walls.some((w) => w.id === incoming.id)) {
       walls.push(incoming);
+      normalizeLoadedWallGroups(walls);
       invalidateLosCache();
+      if (runtime.selectedWallId !== null) callbacks.onUiSync();
+      draw();
+    }
+    return;
+  }
+
+  if (type === 'wall:add-many') {
+    const incomingList = (op.walls ?? []) as WallSegment[];
+    let added = false;
+    for (const incoming of incomingList) {
+      if (!walls.some((w) => w.id === incoming.id)) {
+        walls.push(incoming);
+        added = true;
+      }
+    }
+    if (added) {
+      normalizeLoadedWallGroups(walls);
+      invalidateLosCache();
+      if (runtime.selectedWallId !== null) callbacks.onUiSync();
       draw();
     }
     return;
@@ -233,11 +383,43 @@ function applyDeltaOp(op: Record<string, unknown>): void {
       w.y1 = incoming.y1;
       w.x2 = incoming.x2;
       w.y2 = incoming.y2;
+      w.mx = incoming.mx ?? null;
+      w.my = incoming.my ?? null;
+      w.groupId = w.type === 'door' ? null : incoming.groupId ?? null;
       w.open = incoming.open;
       w.secret = incoming.secret;
       w.revealed = incoming.revealed;
       w.version = incoming.version;
       invalidateLosCache();
+      if (runtime.selectedWallId !== null) callbacks.onUiSync();
+      draw();
+    }
+    return;
+  }
+
+  if (type === 'wall:update-many') {
+    const incomingList = (op.walls ?? []) as WallSegment[];
+    let changed = false;
+    for (const incoming of incomingList) {
+      const w = walls.find((seg) => seg.id === incoming.id);
+      if (w) {
+        w.x1 = incoming.x1;
+        w.y1 = incoming.y1;
+        w.x2 = incoming.x2;
+        w.y2 = incoming.y2;
+        w.mx = incoming.mx ?? null;
+        w.my = incoming.my ?? null;
+        w.groupId = w.type === 'door' ? null : incoming.groupId ?? null;
+        w.open = incoming.open;
+        w.secret = incoming.secret;
+        w.revealed = incoming.revealed;
+        w.version = incoming.version;
+        changed = true;
+      }
+    }
+    if (changed) {
+      invalidateLosCache();
+      if (runtime.selectedWallId !== null) callbacks.onUiSync();
       draw();
     }
     return;
@@ -248,7 +430,31 @@ function applyDeltaOp(op: Record<string, unknown>): void {
     const idx = walls.findIndex((w) => w.id === id);
     if (idx !== -1) {
       walls.splice(idx, 1);
+      if (runtime.selectedWallId === id) runtime.selectedWallId = null;
       invalidateLosCache();
+      callbacks.onUiSync();
+      draw();
+    }
+    return;
+  }
+
+  if (type === 'wall:delete-many') {
+    const ids = new Set(
+      ((op.ids ?? []) as number[]).map((n) => Number(n))
+    );
+    let removed = false;
+    for (let i = walls.length - 1; i >= 0; i--) {
+      if (ids.has(walls[i].id)) {
+        if (runtime.selectedWallId === walls[i].id) {
+          runtime.selectedWallId = null;
+        }
+        walls.splice(i, 1);
+        removed = true;
+      }
+    }
+    if (removed) {
+      invalidateLosCache();
+      callbacks.onUiSync();
       draw();
     }
     return;
@@ -256,7 +462,9 @@ function applyDeltaOp(op: Record<string, unknown>): void {
 
   if (type === 'wall:clear') {
     walls.length = 0;
+    runtime.selectedWallId = null;
     invalidateLosCache();
+    callbacks.onUiSync();
     draw();
     return;
   }
@@ -268,6 +476,23 @@ function applyDeltaOp(op: Record<string, unknown>): void {
       paintObjects.push(...incoming);
       draw();
     }
+    return;
+  }
+
+  if (type === 'automations:sync') {
+    const incoming = op.automations as SceneAutomation[];
+    if (Array.isArray(incoming)) {
+      automations.length = 0;
+      automations.push(...incoming);
+      callbacks.onUiSync();
+      draw();
+    }
+    return;
+  }
+
+  if (type === 'automation:event') {
+    const payload = (op.payload ?? {}) as Record<string, unknown>;
+    handleIncomingAutomationEvent(payload);
     return;
   }
 
@@ -336,6 +561,7 @@ function applyDeltaOp(op: Record<string, unknown>): void {
     if (l) {
       if (typeof l.enabled === 'boolean') los.enabled = l.enabled;
       if (typeof l.peek === 'boolean') los.peek = l.peek;
+      if (typeof l.wallSnap === 'boolean') los.wallSnap = l.wallSnap;
       invalidateLosCache();
       callbacks.onUiSync();
       draw();
@@ -345,6 +571,13 @@ function applyDeltaOp(op: Record<string, unknown>): void {
 
   if (type === 'blob:updated') {
     const layer = op.layer as 'map' | 'fog' | 'paint';
+    if (
+      (layer === 'fog' || layer === 'paint') &&
+      actorId !== undefined &&
+      runtime.currentUser?.id === actorId
+    ) {
+      return;
+    }
     void reloadSceneLayerBlob(layer);
     return;
   }
@@ -367,6 +600,44 @@ function applyDeltaOp(op: Record<string, unknown>): void {
   if (type === 'chat:message') {
     const msg = op.message as ChatMessage;
     callbacks.onChatMessage?.(msg);
+    return;
+  }
+
+  if (type === 'chat:cleared') {
+    callbacks.onChatCleared?.();
+    return;
+  }
+
+  if (type === 'codex:updated') {
+    callbacks.onCodexUpdated?.();
+    return;
+  }
+
+  if (type === 'handout:updated') {
+    callbacks.onHandoutsUpdated?.();
+    return;
+  }
+
+  if (type === 'automation-assets:updated') {
+    callbacks.onAutomationAssetsUpdated?.();
+    return;
+  }
+
+  if (type === 'handout:launch') {
+    const handoutId = Number(op.handoutId);
+    const x = typeof op.x === 'number' ? op.x : undefined;
+    const y = typeof op.y === 'number' ? op.y : undefined;
+    if (Number.isFinite(handoutId) && handoutId > 0) {
+      callbacks.onHandoutLaunched?.(handoutId, x, y);
+    }
+    return;
+  }
+
+  if (type === 'handout:close') {
+    const handoutId = Number(op.handoutId);
+    if (Number.isFinite(handoutId) && handoutId > 0) {
+      callbacks.onHandoutClosed?.(handoutId);
+    }
   }
 }
 
@@ -384,10 +655,11 @@ function handleServerMessage(msg: Record<string, unknown>): void {
     lastSeq = Number(msg.seq ?? lastSeq);
     const deltas = (msg.deltas ?? []) as Array<{
       seq: number;
+      actorId?: number;
       op: Record<string, unknown>;
     }>;
     for (const d of deltas) {
-      applyDeltaOp(d.op);
+      applyDeltaOp(d.op, d.actorId);
       lastSeq = Math.max(lastSeq, d.seq);
     }
     return;
@@ -396,8 +668,10 @@ function handleServerMessage(msg: Record<string, unknown>): void {
   if (type === 'sync:delta') {
     const seq = Number(msg.seq ?? 0);
     if (seq > 0) lastSeq = seq;
+    const actorId =
+      typeof msg.actorId === 'number' ? msg.actorId : undefined;
     const op = msg.op as Record<string, unknown>;
-    if (op) applyDeltaOp(op);
+    if (op) applyDeltaOp(op, actorId);
     return;
   }
 

@@ -1,8 +1,12 @@
 import type {
   AuditLogEntry,
+  AutomationAsset,
+  AutomationAssetKind,
   CampaignSummary,
   CharacterCategory,
   ChatMessage,
+  HandoutFileKind,
+  HandoutItem,
   Pf1eCharacter,
   Pf1eCodexNode,
   Pf1eRuleDetail,
@@ -382,6 +386,18 @@ export const api = {
       method: 'DELETE',
     }),
 
+  uploadAvatar: async (file: File): Promise<{ url: string }> => {
+    const res = await fetch('/api/avatars/upload', {
+      method: 'POST',
+      headers: {
+        'Content-Type': file.type || 'application/octet-stream',
+      },
+      body: file,
+    });
+    if (!res.ok) throw new Error('Avatar upload failed');
+    return (await res.json()) as { url: string };
+  },
+
   importBestiaryCharacter: (
     ruleId: number,
     category: CharacterCategory = 'mob'
@@ -405,5 +421,241 @@ export const api = {
     jsonRequest<{ message: ChatMessage }>('/api/chat', {
       method: 'POST',
       body: JSON.stringify({ message, senderName }),
+    }),
+
+  clearChat: () =>
+    jsonRequest<{ ok: boolean }>('/api/chat', {
+      method: 'DELETE',
+    }),
+
+  archiveChat: (payload?: {
+    title?: string;
+    localDate?: string;
+    tzOffsetMinutes?: number;
+  }) =>
+    jsonRequest<{
+      archive: {
+        id: number;
+        ruleId: number;
+        nodePath: string;
+        title: string;
+        summary: string;
+        messageCount: number;
+        createdAt: string;
+      };
+    }>('/api/chat/archive', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    }),
+
+  renameChatArchive: (id: number, title: string) =>
+    jsonRequest<{ ok: boolean; id: number; title: string }>(
+      `/api/chat/archives/${id}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ title }),
+      }
+    ),
+
+  deleteChatArchive: (id: number) =>
+    jsonRequest<{ ok: boolean }>(`/api/chat/archives/${id}`, {
+      method: 'DELETE',
+    }),
+
+  // GM Handouts & Virtual File System
+  listHandouts: () => jsonRequest<{ handouts: HandoutItem[] }>('/api/handouts'),
+
+  createHandoutFolder: (payload: {
+    name: string;
+    parentId?: number | null;
+    visibleToPlayers?: boolean;
+  }) =>
+    jsonRequest<{ handout: HandoutItem }>('/api/handouts/folder', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  createHandoutNote: (payload: {
+    name: string;
+    fileKind?: 'text' | 'log';
+    textContent?: string;
+    parentId?: number | null;
+    visibleToPlayers?: boolean;
+  }) =>
+    jsonRequest<{ handout: HandoutItem }>('/api/handouts/note', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  createHandoutFromUrl: (payload: {
+    url: string;
+    name?: string;
+    parentId?: number | null;
+    visibleToPlayers?: boolean;
+    fileKind?: HandoutFileKind;
+    downloadToServer?: boolean;
+  }) =>
+    jsonRequest<{ handout: HandoutItem }>('/api/handouts/url', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  uploadHandoutFile: async (
+    file: File,
+    options?: {
+      parentId?: number | null;
+      visibleToPlayers?: boolean;
+    }
+  ): Promise<{ handout: HandoutItem }> => {
+    const qs = new URLSearchParams({ name: file.name });
+    if (options?.parentId !== undefined && options.parentId !== null) {
+      qs.set('parentId', String(options.parentId));
+    }
+    if (options?.visibleToPlayers !== undefined) {
+      qs.set('visibleToPlayers', String(Boolean(options.visibleToPlayers)));
+    }
+    const res = await fetch(`/api/handouts/upload?${qs.toString()}`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': file.type || 'application/octet-stream',
+      },
+      body: file,
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      handout?: HandoutItem;
+      error?: string;
+    };
+    if (!res.ok || !data.handout) {
+      throw new Error(data.error || `Handout upload failed (${res.status})`);
+    }
+    return { handout: data.handout };
+  },
+
+  updateHandout: (
+    id: number,
+    payload: {
+      name?: string;
+      parentId?: number | null;
+      visibleToPlayers?: boolean;
+      cascadeToChildren?: boolean;
+      textContent?: string;
+      externalUrl?: string | null;
+      sortOrder?: number;
+      tags?: string;
+      fileKind?: HandoutFileKind;
+    }
+  ) =>
+    jsonRequest<{ handout: HandoutItem }>(`/api/handouts/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  replaceHandoutFile: async (
+    id: number,
+    file: File
+  ): Promise<{ handout: HandoutItem }> => {
+    const qs = new URLSearchParams({ name: file.name });
+    const res = await fetch(`/api/handouts/${id}/file?${qs.toString()}`, {
+      method: 'PUT',
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': file.type || 'application/octet-stream',
+      },
+      body: file,
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      handout?: HandoutItem;
+      error?: string;
+    };
+    if (!res.ok || !data.handout) {
+      throw new Error(data.error || `File replacement failed (${res.status})`);
+    }
+    return { handout: data.handout };
+  },
+
+  useHandoutAsMap: (id: number) =>
+    jsonRequest<{ mapId: number; name: string; mime: string }>(
+      `/api/handouts/${id}/use-as-map`,
+      {
+        method: 'POST',
+      }
+    ),
+
+  bulkHandouts: (payload: {
+    ids: number[];
+    action: 'move' | 'visibility' | 'delete';
+    parentId?: number | null;
+    visibleToPlayers?: boolean;
+  }) =>
+    jsonRequest<{ ok: boolean; deletedIds?: number[] }>('/api/handouts/bulk', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteHandout: (id: number) =>
+    jsonRequest<{ ok: boolean; deletedIds: number[] }>(`/api/handouts/${id}`, {
+      method: 'DELETE',
+    }),
+
+  // Automation Media Assets (VFX / SFX / Handout Media)
+  listAutomationAssets: () =>
+    jsonRequest<{ assets: AutomationAsset[] }>('/api/automation-assets'),
+
+  uploadAutomationAsset: async (
+    file: File,
+    options?: {
+      name?: string;
+      kind?: AutomationAssetKind;
+    }
+  ): Promise<{ asset: AutomationAsset }> => {
+    const qs = new URLSearchParams({ name: options?.name || file.name });
+    if (options?.kind) {
+      qs.set('kind', options.kind);
+    }
+    const res = await fetch(`/api/automation-assets/upload?${qs.toString()}`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': file.type || 'application/octet-stream',
+      },
+      body: file,
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      asset?: AutomationAsset;
+      error?: string;
+    };
+    if (!res.ok || !data.asset) {
+      throw new Error(data.error || `Asset upload failed (${res.status})`);
+    }
+    return { asset: data.asset };
+  },
+
+  createAutomationAssetFromUrl: (payload: {
+    url: string;
+    name?: string;
+    kind?: AutomationAssetKind;
+    downloadToServer?: boolean;
+  }) =>
+    jsonRequest<{ asset: AutomationAsset }>('/api/automation-assets/url', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateAutomationAsset: (
+    id: number,
+    payload: {
+      name?: string;
+      kind?: AutomationAssetKind;
+    }
+  ) =>
+    jsonRequest<{ asset: AutomationAsset }>(`/api/automation-assets/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteAutomationAsset: (id: number) =>
+    jsonRequest<{ ok: boolean }>(`/api/automation-assets/${id}`, {
+      method: 'DELETE',
     }),
 };

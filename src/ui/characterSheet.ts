@@ -4,7 +4,10 @@ import {
   formatSigned,
   syncClassSkills,
 } from '../pf1e/calc';
-import { runtime } from '../state';
+import { evaluateFlankingForAttack } from '../pf1e/flanking';
+import { draw } from '../renderer';
+import { canControlToken, grid, runtime, tokens, walls } from '../state';
+import { sendSyncAction } from '../sync';
 import type {
   AbilityKey,
   CharacterCategory,
@@ -22,11 +25,14 @@ export interface CharacterSheetCallbacks {
   onPostText: (text: string) => Promise<void>;
   onInspectRule?: (ruleId: number) => void;
   onCharacterSaved?: (char: Pf1eCharacter) => void;
+  onOpenChange?: () => void;
+  getCharactersById?: () => Map<number, Pf1eCharacter>;
 }
 
 interface OpenSheetEntry {
   win: FloatingWindowInstance;
   char: Pf1eCharacter;
+  tokenId?: number;
   renderAll: () => void;
 }
 
@@ -41,10 +47,31 @@ export function getOpenCharacter(id: number): Pf1eCharacter | null {
   return openSheets.get(id)?.char ?? null;
 }
 
+export function isCharacterSheetOpen(id: number): boolean {
+  const entry = openSheets.get(id);
+  return Boolean(entry && entry.win.state.open);
+}
+
+export function closeCharacterSheet(id: number): boolean {
+  const entry = openSheets.get(id);
+  if (!entry) return false;
+  const wasOpen = entry.win.state.open;
+  entry.win.setOpen(false);
+  entry.win.win.remove();
+  openSheets.delete(id);
+  return wasOpen;
+}
+
 export function saveAndRefreshOpenCharacter(char: Pf1eCharacter): void {
   const entry = openSheets.get(char.id);
   if (entry) {
     entry.char = char;
+    entry.renderAll();
+  }
+}
+
+export function refreshAllOpenCharacterSheets(): void {
+  for (const entry of openSheets.values()) {
     entry.renderAll();
   }
 }
@@ -143,7 +170,8 @@ function canEditCharacter(char: Pf1eCharacter): boolean {
   const u = runtime.currentUser;
   if (!u) return false;
   if (u.isAdmin || u.role === 'gm') return true;
-  return char.category === 'pc' && char.ownerId === u.id;
+  if (char.category === 'pc' || char.ownerId === u.id) return true;
+  return tokens.some((t) => t.characterId === char.id && canControlToken(t));
 }
 
 const ABIL_FULL_NAMES: Record<AbilityKey, string> = {
@@ -173,14 +201,17 @@ function calcHeavyLoad(strTotal: number): number {
 
 export function openCharacterSheet(
   initialChar: Pf1eCharacter,
-  callbacks: CharacterSheetCallbacks
+  callbacks: CharacterSheetCallbacks,
+  tokenId?: number
 ): void {
   const existing = openSheets.get(initialChar.id);
   if (existing) {
     existing.char = initialChar;
+    if (tokenId !== undefined) existing.tokenId = tokenId;
     existing.win.setOpen(true);
     existing.renderAll();
     lastFocusedCharacterId = initialChar.id;
+    callbacks.onOpenChange?.();
     return;
   }
 
@@ -204,10 +235,14 @@ export function openCharacterSheet(
     collapsible: true,
     closable: true,
     defaultCollapsed: false,
+    storageKey: `sheet-${char.id}`,
     onClose: () => {
+      win.win.remove();
       openSheets.delete(char.id);
+      callbacks.onOpenChange?.();
     },
   });
+  win.setOpen(true);
 
   win.win.addEventListener('pointerdown', () => {
     lastFocusedCharacterId = char.id;
@@ -253,9 +288,7 @@ export function openCharacterSheet(
     const isOpen = expandedSections.has(sectionKey);
     const toggleBtn = document.createElement('button');
     toggleBtn.type = 'button';
-    toggleBtn.className = 'mini-btn';
-    toggleBtn.style.padding = '1px 5px';
-    toggleBtn.style.fontSize = '10px';
+    toggleBtn.className = 'mini-btn mini-btn-xs';
     toggleBtn.title = 'Expand typed mods & notes';
     toggleBtn.textContent = isOpen ? '▴ Mods' : '⚙ Mods';
     toggleBtn.addEventListener('click', () => {
@@ -277,12 +310,7 @@ export function openCharacterSheet(
     if (!isOpen) return;
 
     const drawer = document.createElement('div');
-    drawer.style.borderTop = '1px solid var(--border-default)';
-    drawer.style.paddingTop = '5px';
-    drawer.style.marginTop = '4px';
-    drawer.style.display = 'flex';
-    drawer.style.flexDirection = 'column';
-    drawer.style.gap = '4px';
+    drawer.className = 'pf-drawer';
 
     if (!char.typedMods) char.typedMods = [];
     if (!char.sectionNotes) char.sectionNotes = {};
@@ -291,16 +319,13 @@ export function openCharacterSheet(
     const matching = char.typedMods.filter((m) => targetValues.has(m.target));
 
     const topBar = document.createElement('div');
-    topBar.style.display = 'flex';
-    topBar.style.alignItems = 'center';
-    topBar.style.justifyContent = 'space-between';
+    topBar.className = 'panel-row';
     const lbl = document.createElement('span');
     lbl.className = 'pf-col-hdr';
     lbl.textContent = 'Typed Modifiers & Notes';
     const addBtn = document.createElement('button');
     addBtn.type = 'button';
-    addBtn.className = 'mini-btn';
-    addBtn.style.padding = '1px 6px';
+    addBtn.className = 'mini-btn mini-btn-xs';
     addBtn.textContent = '+ Mod';
     addBtn.disabled = !canEditCharacter(char) || targets.length === 0;
     addBtn.addEventListener('click', () => {
@@ -321,10 +346,7 @@ export function openCharacterSheet(
 
     for (const m of matching) {
       const row = document.createElement('div');
-      row.style.display = 'flex';
-      row.style.alignItems = 'center';
-      row.style.gap = '4px';
-      row.style.flexWrap = 'wrap';
+      row.className = 'pf-formula-row';
 
       const chk = document.createElement('input');
       chk.type = 'checkbox';
@@ -339,9 +361,7 @@ export function openCharacterSheet(
 
       if (targets.length > 1) {
         const tSel = document.createElement('select');
-        tSel.className = 'vtt-select';
-        tSel.style.height = '22px';
-        tSel.style.fontSize = '10px';
+        tSel.className = 'vtt-select vtt-select-xs';
         tSel.disabled = !canEditCharacter(char);
         for (const t of targets) {
           const opt = document.createElement('option');
@@ -359,9 +379,7 @@ export function openCharacterSheet(
       }
 
       const bSel = document.createElement('select');
-      bSel.className = 'vtt-select';
-      bSel.style.height = '22px';
-      bSel.style.fontSize = '10px';
+      bSel.className = 'vtt-select vtt-select-xs';
       bSel.disabled = !canEditCharacter(char);
       for (const bt of BONUS_TYPES) {
         const opt = document.createElement('option');
@@ -473,7 +491,11 @@ export function openCharacterSheet(
     return inp;
   }
 
-  function makePill(main: string, sub?: string): HTMLDivElement {
+  function makePill(
+    main: string,
+    sub?: string,
+    onClick?: () => void
+  ): HTMLDivElement {
     const el = document.createElement('div');
     el.className = 'pf-pill';
     el.textContent = main;
@@ -482,6 +504,19 @@ export function openCharacterSheet(
       s.className = 'pf-pill-sub';
       s.textContent = sub;
       el.appendChild(s);
+    }
+    if (onClick) {
+      el.classList.add('rollable');
+      el.setAttribute('role', 'button');
+      el.tabIndex = 0;
+      el.title = `Roll ${main}`;
+      el.addEventListener('click', onClick);
+      el.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          onClick();
+        }
+      });
     }
     return el;
   }
@@ -526,13 +561,13 @@ export function openCharacterSheet(
 
     const logo = document.createElement('div');
     logo.className = 'pf-logo-block';
-    const lTitle = document.createElement('div');
-    lTitle.className = 'pf-logo-title';
-    lTitle.textContent = 'PATHFINDER';
-    const lSub = document.createElement('div');
-    lSub.className = 'pf-logo-sub';
-    lSub.textContent = 'CHARACTER SHEET';
-    logo.append(lTitle, lSub);
+    if (char.avatarUrl) {
+      const portrait = document.createElement('img');
+      portrait.src = char.avatarUrl;
+      portrait.alt = char.name;
+      portrait.className = 'pf-portrait-img';
+      logo.appendChild(portrait);
+    }
 
     const metaGrid = document.createElement('div');
     metaGrid.className = 'pf-meta-grid';
@@ -543,8 +578,23 @@ export function openCharacterSheet(
       makeLabeledField(
         'Character Name',
         makeLineText(char.name, (v) => {
-          char.name = v.trim() || char.name;
+          const next = v.trim();
+          if (!next) return;
+          char.name = next;
           titleEl.textContent = `⠿ ${char.name}`;
+          if (char.category !== 'mob') {
+            for (const t of tokens) {
+              if (t.characterId === char.id) {
+                t.label = char.name.slice(0, 32);
+                sendSyncAction({
+                  action: 'token:rename',
+                  id: t.id,
+                  label: t.label,
+                });
+              }
+            }
+            draw();
+          }
         }),
         2
       ),
@@ -708,7 +758,13 @@ export function openCharacterSheet(
     }
 
     for (const k of ['str', 'dex', 'con', 'int', 'wis', 'cha'] as AbilityKey[]) {
-      const pill = makePill(k.toUpperCase(), ABIL_FULL_NAMES[k]);
+      const rollAbil = () => {
+        void callbacks.onRoll(
+          `${char.name} · ${k.toUpperCase()}`,
+          `1d20 ${formatSigned(calc.abilities[k].mod)}`
+        );
+      };
+      const pill = makePill(k.toUpperCase(), ABIL_FULL_NAMES[k], rollAbil);
       const baseIn = makeBoxNum(char.abilities.base[k], (n) => {
         char.abilities.base[k] = n;
       });
@@ -868,18 +924,19 @@ export function openCharacterSheet(
     initRow.className = 'pf-formula-row';
     initRow.style.flexWrap = 'nowrap';
     initRow.style.gap = '3px';
-    const initBtn = document.createElement('button');
-    initBtn.type = 'button';
-    initBtn.className = 'pf-roll-box';
-    initBtn.textContent = formatSigned(calc.initiative);
-    initBtn.addEventListener('click', () => {
+    const rollInit = () => {
       void callbacks.onRoll(
         `${char.name} · Initiative`,
         `1d20 ${formatSigned(calc.initiative)}`
       );
-    });
+    };
+    const initBtn = document.createElement('button');
+    initBtn.type = 'button';
+    initBtn.className = 'pf-roll-box';
+    initBtn.textContent = formatSigned(calc.initiative);
+    initBtn.addEventListener('click', rollInit);
     initRow.append(
-      makePill('INIT', 'Modifier'),
+      makePill('INIT', 'Modifier', rollInit),
       makeTerm('Total', initBtn),
       document.createTextNode('='),
       makeTerm('Dex', makeBoxNum(calc.abilities.dex.mod, () => {}, true)),
@@ -987,17 +1044,18 @@ export function openCharacterSheet(
     for (const [sKey, sLabel, sSub, sTotal, sBase, sAbil] of saveDefs) {
       const sRow = document.createElement('div');
       sRow.className = 'pf-formula-row';
-      const rollBtn = document.createElement('button');
-      rollBtn.type = 'button';
-      rollBtn.className = 'pf-roll-box';
-      rollBtn.textContent = formatSigned(sTotal);
-      rollBtn.addEventListener('click', () => {
+      const rollSave = () => {
         void callbacks.onRoll(
           `${char.name} · ${sLabel}`,
           `1d20 ${formatSigned(sTotal)}`
         );
-      });
-      const pill = makePill(sLabel, sSub);
+      };
+      const rollBtn = document.createElement('button');
+      rollBtn.type = 'button';
+      rollBtn.className = 'pf-roll-box';
+      rollBtn.textContent = formatSigned(sTotal);
+      rollBtn.addEventListener('click', rollSave);
+      const pill = makePill(sLabel, sSub, rollSave);
       pill.style.width = '92px';
       sRow.append(
         pill,
@@ -1047,17 +1105,18 @@ export function openCharacterSheet(
 
     const cmbRow = document.createElement('div');
     cmbRow.className = 'pf-formula-row';
-    const cmbBtn = document.createElement('button');
-    cmbBtn.type = 'button';
-    cmbBtn.className = 'pf-roll-box';
-    cmbBtn.textContent = formatSigned(calc.cmb);
-    cmbBtn.addEventListener('click', () => {
+    const rollCmb = () => {
       void callbacks.onRoll(
         `${char.name} · CMB`,
         `1d20 ${formatSigned(calc.cmb)}`
       );
-    });
-    const cmbPill = makePill('CMB');
+    };
+    const cmbBtn = document.createElement('button');
+    cmbBtn.type = 'button';
+    cmbBtn.className = 'pf-roll-box';
+    cmbBtn.textContent = formatSigned(calc.cmb);
+    cmbBtn.addEventListener('click', rollCmb);
+    const cmbPill = makePill('CMB', undefined, rollCmb);
     cmbPill.style.width = '54px';
     cmbRow.append(
       cmbPill,
@@ -1129,14 +1188,45 @@ export function openCharacterSheet(
     weapHdr.append(weapTitle, addAtkBtn);
     leftCol.appendChild(weapHdr);
 
+    const charMap = callbacks.getCharactersById?.() ?? new Map<number, Pf1eCharacter>();
+    charMap.set(char.id, char);
+    const sheetEntry = openSheets.get(char.id);
+    const preferredTokenId = sheetEntry?.tokenId;
+    const selectedTok =
+      runtime.selectedTokenId !== null
+        ? tokens.find((t) => t.id === runtime.selectedTokenId && t.characterId === char.id)
+        : undefined;
+    const boundTok =
+      preferredTokenId !== undefined
+        ? tokens.find((t) => t.id === preferredTokenId && t.characterId === char.id)
+        : undefined;
+    const activeToken =
+      selectedTok ??
+      boundTok ??
+      tokens.find((t) => t.characterId === char.id);
+
     for (const atk of calc.attacks) {
+      const flank = evaluateFlankingForAttack(
+        activeToken,
+        char,
+        atk.entry,
+        tokens,
+        charMap,
+        walls,
+        grid.size
+      );
       const wCard = document.createElement('div');
       wCard.className = 'pf-weapon-card';
 
       const wHdr = document.createElement('div');
       wHdr.className = 'pf-weapon-hdr';
+      const flankHdrTag = flank.isFlanking
+        ? ` <span class="vtt-badge" style="padding:0 4px;font-size:8px;margin-left:4px;">+${flank.attackBonus} Flank${flank.sneakAttackDice ? ` · +${flank.sneakAttackDice}` : ''}</span>`
+        : flank.negatedReason
+        ? ` <span class="vtt-status-text" style="font-size:8px;margin-left:4px;">(Flank negated: ${flank.negatedReason})</span>`
+        : '';
       wHdr.innerHTML =
-        '<span>Weapon</span><span>Attack Bonus</span><span>Critical</span><span></span>';
+        `<span>Weapon${flankHdrTag}</span><span>Attack Bonus</span><span>Critical</span><span></span>`;
 
       const wBody = document.createElement('div');
       wBody.className = 'pf-weapon-body';
@@ -1150,23 +1240,50 @@ export function openCharacterSheet(
       atkBtn.style.width = 'auto';
       atkBtn.style.minWidth = '40px';
       atkBtn.style.padding = '2px 6px';
-      atkBtn.textContent = atk.iterativeLabel;
+      atkBtn.textContent = flank.isFlanking
+        ? atk.iteratives.map((b) => formatSigned(b + flank.attackBonus)).join('/')
+        : atk.iterativeLabel;
+      if (flank.isFlanking) {
+        atkBtn.title = `Includes +${flank.attackBonus} Flanking vs ${flank.targetName} (with ${flank.allyNames.join(', ')})`;
+      } else if (flank.negatedReason) {
+        atkBtn.title = `Flanking negated: ${flank.negatedReason}`;
+      }
       const activeModNames = (atk.entry.mods ?? [])
         .filter((m) => m.enabled)
         .map((m) => m.name);
+      if (flank.isFlanking) {
+        activeModNames.push(`+${flank.attackBonus} Flanking`);
+      }
       const modSuffix =
         activeModNames.length > 0 ? ` [${activeModNames.join(', ')}]` : '';
       const extraDmgTypes = (atk.entry.mods ?? [])
         .filter((m) => m.enabled && m.damageType)
         .map((m) => m.damageType!.trim());
+      if (flank.isFlanking) {
+        for (const dt of flank.extraDamageTypes) {
+          if (!extraDmgTypes.includes(dt)) extraDmgTypes.push(dt);
+        }
+      }
       const fullDmgType = [atk.entry.damageType, ...extraDmgTypes]
         .filter(Boolean)
         .join(' + ');
 
+      const effectiveAtkExpr = flank.isFlanking
+        ? `${atk.attackRollExpr} + ${flank.attackBonus}`
+        : atk.attackRollExpr;
+      const effectiveDmgExpr =
+        flank.isFlanking && flank.sneakAttackDice
+          ? `${atk.damageRollExpr} + ${flank.sneakAttackDice}`
+          : atk.damageRollExpr;
+      const dmgModSuffix =
+        flank.isFlanking && flank.notes.length > 0
+          ? ` [${flank.notes.join(', ')} (Flanking)]`
+          : '';
+
       atkBtn.addEventListener('click', () => {
         void callbacks.onRoll(
           `${char.name} · ${atk.entry.name}${modSuffix}`,
-          atk.attackRollExpr
+          effectiveAtkExpr
         );
       });
 
@@ -1192,12 +1309,12 @@ export function openCharacterSheet(
         void callbacks
           .onRoll(
             `${char.name} · ${atk.entry.name}${modSuffix}`,
-            atk.attackRollExpr
+            effectiveAtkExpr
           )
           .then(() =>
             callbacks.onRoll(
-              `${char.name} · ${atk.entry.name} Damage (${fullDmgType || 'untyped'})`,
-              atk.damageRollExpr
+              `${char.name} · ${atk.entry.name} Damage (${fullDmgType || 'untyped'})${dmgModSuffix}`,
+              effectiveDmgExpr
             )
           );
       });
@@ -1256,11 +1373,11 @@ export function openCharacterSheet(
       dmgBtn.type = 'button';
       dmgBtn.className = 'pf-roll-box';
       dmgBtn.textContent = 'Roll';
-      dmgBtn.title = atk.damageRollExpr;
+      dmgBtn.title = effectiveDmgExpr;
       dmgBtn.addEventListener('click', () => {
         void callbacks.onRoll(
-          `${char.name} · ${atk.entry.name} Damage (${fullDmgType || 'untyped'})`,
-          atk.damageRollExpr
+          `${char.name} · ${atk.entry.name} Damage (${fullDmgType || 'untyped'})${dmgModSuffix}`,
+          effectiveDmgExpr
         );
       });
       dmgWrap.append(dmgIn, dmgBtn);
@@ -1270,17 +1387,11 @@ export function openCharacterSheet(
 
       if (wExpOpen) {
         const wDrawer = document.createElement('div');
-        wDrawer.style.borderTop = '1px solid var(--border-default)';
+        wDrawer.className = 'pf-drawer';
         wDrawer.style.padding = '6px';
-        wDrawer.style.display = 'flex';
-        wDrawer.style.flexDirection = 'column';
-        wDrawer.style.gap = '5px';
 
         const propRow = document.createElement('div');
-        propRow.style.display = 'flex';
-        propRow.style.gap = '4px';
-        propRow.style.flexWrap = 'wrap';
-        propRow.style.alignItems = 'center';
+        propRow.className = 'pf-formula-row';
 
         const makeAbilSel = (
           val: AbilityKey | null,
@@ -1288,9 +1399,7 @@ export function openCharacterSheet(
           onChange: (v: AbilityKey | null) => void
         ) => {
           const sel = document.createElement('select');
-          sel.className = 'vtt-select';
-          sel.style.height = '22px';
-          sel.style.fontSize = '10px';
+          sel.className = 'vtt-select vtt-select-xs';
           sel.disabled = !canEditCharacter(char);
           if (allowNone) {
             const opt = document.createElement('option');
@@ -1385,9 +1494,7 @@ export function openCharacterSheet(
         for (const [pName, pAtk, pDmg, pType] of presets) {
           const pBtn = document.createElement('button');
           pBtn.type = 'button';
-          pBtn.className = 'mini-btn';
-          pBtn.style.padding = '1px 5px';
-          pBtn.style.fontSize = '10px';
+          pBtn.className = 'mini-btn mini-btn-xs';
           pBtn.textContent = `+ ${pName}`;
           pBtn.disabled = !canEditCharacter(char);
           pBtn.addEventListener('click', () => {
@@ -1940,8 +2047,7 @@ export function openCharacterSheet(
         row.appendChild(nIn);
         const fExpBtn = document.createElement('button');
         fExpBtn.type = 'button';
-        fExpBtn.className = 'mini-btn';
-        fExpBtn.style.padding = '1px 5px';
+        fExpBtn.className = 'mini-btn mini-btn-xs';
         fExpBtn.textContent = fOpen ? '▴' : '⚙';
         fExpBtn.title = 'Expand rule notes / summary';
         fExpBtn.addEventListener('click', () => {
@@ -2367,6 +2473,7 @@ export function openCharacterSheet(
     renderConfigTab();
   }
 
-  openSheets.set(char.id, { win, char, renderAll });
+  openSheets.set(char.id, { win, char, tokenId, renderAll });
   renderAll();
+  callbacks.onOpenChange?.();
 }

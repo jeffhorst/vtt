@@ -5,8 +5,18 @@ import {
   prefetchSceneMap,
   saveActiveSceneCamera,
 } from '../persistence';
-import { draw } from '../renderer';
-import { rulesConfig, runtime, tokens } from '../state';
+import { draw, isTokenVisibleToPlayers } from '../renderer';
+import {
+  campaignUsers,
+  canControlToken,
+  rulesConfig,
+  runtime,
+  tokens,
+} from '../state';
+import {
+  formatTokenControlButtonLabel,
+  renderTokenControlPicker,
+} from './tokenControlPicker';
 import { sendSyncAction } from '../sync';
 import type {
   CharacterCategory,
@@ -23,11 +33,55 @@ export interface MenuTabCallbacks {
   onSceneRenamed?: (sceneId: number, name: string) => void;
 }
 
-export function setupChatTab(pane: HTMLDivElement): () => Promise<void> {
+export function setupChatTab(
+  pane: HTMLDivElement,
+  onArchived?: (archive: {
+    id: number;
+    ruleId: number;
+    nodePath: string;
+    title: string;
+  }) => void
+): () => Promise<void> {
   pane.textContent = '';
   pane.style.height = '100%';
   const wrapper = document.createElement('div');
   wrapper.className = 'chat-pane';
+
+  const toolbarRow = document.createElement('div');
+  toolbarRow.className = 'panel-row';
+  toolbarRow.style.justifyContent = 'space-between';
+  toolbarRow.style.alignItems = 'center';
+  toolbarRow.style.padding = '4px 2px 0 2px';
+  toolbarRow.style.flexShrink = '0';
+  toolbarRow.style.gap = '6px';
+
+  const statusEl = document.createElement('span');
+  statusEl.className = 'vtt-status-text u-truncate';
+  statusEl.style.fontSize = '11px';
+
+  const actionBtns = document.createElement('div');
+  actionBtns.className = 'panel-row';
+  actionBtns.style.gap = '6px';
+  actionBtns.style.flexShrink = '0';
+
+  const archiveBtn = document.createElement('button');
+  archiveBtn.type = 'button';
+  archiveBtn.className = 'mini-btn';
+  archiveBtn.style.padding = '4px 10px';
+  archiveBtn.style.fontSize = '12px';
+  archiveBtn.textContent = 'Archive';
+  archiveBtn.title = 'Save chat log to Codex > Archive and clear chat';
+
+  const clearBtn = document.createElement('button');
+  clearBtn.type = 'button';
+  clearBtn.className = 'mini-btn';
+  clearBtn.style.padding = '4px 10px';
+  clearBtn.style.fontSize = '12px';
+  clearBtn.textContent = 'Clear';
+  clearBtn.title = 'Delete all chat messages';
+
+  actionBtns.append(archiveBtn, clearBtn);
+  toolbarRow.append(statusEl, actionBtns);
 
   const logEl = document.createElement('div');
   logEl.className = 'chat-log';
@@ -46,16 +100,40 @@ export function setupChatTab(pane: HTMLDivElement): () => Promise<void> {
   sendBtn.textContent = 'Send';
 
   form.append(input, sendBtn);
-  wrapper.append(logEl, form);
+  wrapper.append(toolbarRow, logEl, form);
   pane.appendChild(wrapper);
+
+  let statusClearTimer: ReturnType<typeof setTimeout> | undefined;
+  let hasMessages = false;
+  let busy = false;
+
+  function showStatus(msg: string, durationMs = 3000): void {
+    clearTimeout(statusClearTimer);
+    statusEl.textContent = msg;
+    if (durationMs > 0) {
+      statusClearTimer = setTimeout(() => {
+        statusEl.textContent = '';
+      }, durationMs);
+    }
+  }
+
+  function syncActionButtons(): void {
+    const authed = Boolean(runtime.currentUser);
+    archiveBtn.disabled = !authed || !hasMessages || busy;
+    clearBtn.disabled = !authed || !hasMessages || busy;
+  }
 
   async function refreshChat(): Promise<void> {
     if (!runtime.currentUser) {
+      hasMessages = false;
+      syncActionButtons();
       logEl.textContent = 'Sign in under Config to view campaign chat.';
       return;
     }
     try {
       const { messages } = await api.listChat();
+      hasMessages = messages.length > 0;
+      syncActionButtons();
       logEl.textContent = '';
       for (const msg of messages) {
         const entry = document.createElement('div');
@@ -109,9 +187,61 @@ export function setupChatTab(pane: HTMLDivElement): () => Promise<void> {
         logEl.scrollTop = logEl.scrollHeight;
       });
     } catch {
+      hasMessages = false;
+      syncActionButtons();
       logEl.textContent = 'Sign in under Config to join campaign chat.';
     }
   }
+
+  clearBtn.addEventListener('click', async () => {
+    if (busy || !hasMessages) return;
+    busy = true;
+    syncActionButtons();
+    try {
+      await api.clearChat();
+      await refreshChat();
+      showStatus('Chat cleared');
+    } catch (err) {
+      showStatus(
+        err instanceof Error ? err.message : 'Could not clear chat'
+      );
+    } finally {
+      busy = false;
+      syncActionButtons();
+    }
+  });
+
+  archiveBtn.addEventListener('click', async () => {
+    if (busy || !hasMessages) return;
+    busy = true;
+    syncActionButtons();
+    try {
+      const now = new Date();
+      const localDate = now.toLocaleString([], {
+        year: 'numeric',
+        month: 'short',
+        day: 'numeric',
+        hour: 'numeric',
+        minute: '2-digit',
+      });
+      const { archive } = await api.archiveChat({
+        localDate,
+        tzOffsetMinutes: now.getTimezoneOffset(),
+      });
+      await refreshChat();
+      showStatus(`Archived: ${archive.title}`, 4000);
+      onArchived?.(archive);
+    } catch (err) {
+      showStatus(
+        err instanceof Error ? err.message : 'Could not archive chat'
+      );
+    } finally {
+      busy = false;
+      syncActionButtons();
+    }
+  });
+
+  syncActionButtons();
 
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -134,6 +264,7 @@ export function setupActorsTab(
   actorCallbacks?: {
     onOpenSheet: (char: Pf1eCharacter) => void;
     onAddCharacterToMap: (char: Pf1eCharacter) => Promise<void>;
+    onPickBestiary?: (category: 'npc' | 'mob') => void;
   }
 ): { renderTokens: () => void; refreshCharacters: () => Promise<void> } {
   pane.textContent = '';
@@ -149,12 +280,13 @@ export function setupActorsTab(
 
   const categorySections: Array<{
     cat: CharacterCategory;
-    label: string;
+    title: string;
+    header: HTMLDivElement;
     body: HTMLDivElement;
   }> = [
-    { cat: 'pc', label: '+ New PC', body: pcsAcc.body },
-    { cat: 'npc', label: '+ New NPC', body: npcsAcc.body },
-    { cat: 'mob', label: '+ New Mob', body: mobsAcc.body },
+    { cat: 'pc', title: 'New PC', header: pcsAcc.header, body: pcsAcc.body },
+    { cat: 'npc', title: 'New NPC', header: npcsAcc.header, body: npcsAcc.body },
+    { cat: 'mob', title: 'New Mob', header: mobsAcc.header, body: mobsAcc.body },
   ];
 
   const catLists = new Map<CharacterCategory, HTMLDivElement>();
@@ -163,10 +295,15 @@ export function setupActorsTab(
   for (const sec of categorySections) {
     const addBtn = document.createElement('button');
     addBtn.type = 'button';
-    addBtn.className = 'mini-btn';
-    addBtn.textContent = sec.label;
-    addBtn.style.marginBottom = '6px';
-    addBtn.addEventListener('click', async () => {
+    addBtn.className = 'accordion-header-btn';
+    addBtn.textContent = '+';
+    addBtn.title = sec.title;
+    addBtn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      if ((sec.cat === 'mob' || sec.cat === 'npc') && actorCallbacks?.onPickBestiary) {
+        actorCallbacks.onPickBestiary(sec.cat);
+        return;
+      }
       try {
         const payload = createBlankCharacterPayload(
           sec.cat,
@@ -179,10 +316,11 @@ export function setupActorsTab(
         console.warn('Could not create character:', err);
       }
     });
+    sec.header.appendChild(addBtn);
 
     const cList = document.createElement('div');
     cList.className = 'vtt-list';
-    sec.body.append(addBtn, cList);
+    sec.body.appendChild(cList);
     catNewBtns.set(sec.cat, addBtn);
     catLists.set(sec.cat, cList);
   }
@@ -270,15 +408,13 @@ export function setupActorsTab(
         cList.textContent = '';
         const filtered = characters.filter((c) => c.category === cat);
         if (filtered.length === 0) {
-          cList.textContent = `No ${cat.toUpperCase()}s yet.`;
           continue;
         }
         for (const char of filtered) {
           const item = document.createElement('div');
           item.className = 'vtt-list-item';
 
-          const canPlace =
-            isGm || (cat === 'pc' && char.ownerId === runtime.currentUser?.id);
+          const canPlace = isGm || cat === 'pc';
 
           const left = document.createElement('div');
           left.className = 'panel-row';
@@ -304,13 +440,11 @@ export function setupActorsTab(
           );
 
           const lbl = document.createElement('span');
+          lbl.className = 'u-truncate';
           const lvl = char.classes.reduce((s, c) => s + (c.level || 0), 0);
           const sub = char.cr ? `CR ${char.cr}` : `Lvl ${lvl}`;
           lbl.textContent = `${char.name} (${sub})`;
           lbl.title = lbl.textContent;
-          lbl.style.overflow = 'hidden';
-          lbl.style.textOverflow = 'ellipsis';
-          lbl.style.whiteSpace = 'nowrap';
 
           left.append(colorBtn, lbl);
 
@@ -375,19 +509,18 @@ export function setupActorsTab(
 
   function renderTokens(): void {
     listEl.textContent = '';
-    const isGm =
-      runtime.currentUser?.role === 'gm' || runtime.currentUser?.isAdmin;
     for (const token of tokens) {
+      if (!isTokenVisibleToPlayers(token)) continue;
       const item = document.createElement('div');
       item.className = 'vtt-list-item';
       if (token.id === runtime.selectedTokenId) item.classList.add('active');
 
-      const canControl = Boolean(
-        isGm || (runtime.currentUser && token.ownerId === runtime.currentUser.id)
-      );
+      const canControl = canControlToken(token);
 
       const left = document.createElement('div');
       left.className = 'panel-row';
+      left.style.flex = '1';
+      left.style.minWidth = '0';
 
       const { btn: colorBtn, paletteBox } = makeColorPickerButton(
         token.color,
@@ -399,13 +532,68 @@ export function setupActorsTab(
         }
       );
 
-      const label = document.createElement('span');
-      label.textContent = token.label;
-
-      left.append(colorBtn, label);
+      if (canControl) {
+        const labelIn = document.createElement('input');
+        labelIn.type = 'text';
+        labelIn.className = 'pf-line-input';
+        labelIn.value = token.label;
+        labelIn.title = 'Click to rename token';
+        labelIn.style.flex = '1';
+        labelIn.style.minWidth = '0';
+        const commitRename = () => {
+          const next = labelIn.value.trim().slice(0, 32);
+          if (!next) {
+            labelIn.value = token.label;
+            return;
+          }
+          if (next === token.label) return;
+          token.label = next;
+          sendSyncAction({ action: 'token:rename', id: token.id, label: next });
+          draw();
+        };
+        labelIn.addEventListener('change', commitRename);
+        labelIn.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') {
+            commitRename();
+            labelIn.blur();
+          }
+        });
+        left.append(colorBtn, labelIn);
+      } else {
+        const label = document.createElement('span');
+        label.textContent = token.label;
+        left.append(colorBtn, label);
+      }
 
       const actions = document.createElement('div');
       actions.className = 'panel-row';
+
+      const isGm =
+        runtime.currentUser?.role === 'gm' ||
+        Boolean(runtime.currentUser?.isAdmin);
+      const controlBox = document.createElement('div');
+      controlBox.className = 'token-control-inline';
+      controlBox.style.display = 'none';
+
+      if (isGm) {
+        const ctrlBtn = document.createElement('button');
+        ctrlBtn.type = 'button';
+        ctrlBtn.className = 'mini-btn';
+        if (Array.isArray(token.controlledBy)) ctrlBtn.classList.add('active');
+        ctrlBtn.textContent = formatTokenControlButtonLabel(token);
+        ctrlBtn.title = 'Assign player control of this token';
+        ctrlBtn.addEventListener('click', () => {
+          const opening = controlBox.style.display === 'none';
+          controlBox.style.display = opening ? 'flex' : 'none';
+          if (opening) {
+            renderTokenControlPicker(controlBox, token, () => {
+              ctrlBtn.textContent = formatTokenControlButtonLabel(token);
+              ctrlBtn.classList.toggle('active', Array.isArray(token.controlledBy));
+            });
+          }
+        });
+        actions.appendChild(ctrlBtn);
+      }
 
       const selectBtn = document.createElement('button');
       selectBtn.type = 'button';
@@ -418,9 +606,7 @@ export function setupActorsTab(
       });
       actions.appendChild(selectBtn);
 
-      const canDelete =
-        isGm ||
-        (runtime.currentUser && token.ownerId === runtime.currentUser.id);
+      const canDelete = canControlToken(token);
       if (canDelete) {
         const delBtn = document.createElement('button');
         delBtn.type = 'button';
@@ -433,7 +619,7 @@ export function setupActorsTab(
       }
 
       item.append(left, actions);
-      listEl.append(item, paletteBox);
+      listEl.append(item, paletteBox, controlBox);
     }
   }
 
@@ -489,13 +675,9 @@ export function setupScenesAccordion(
         }
 
         const title = document.createElement('span');
+        title.className = 'u-truncate';
         title.textContent = scene.name;
         title.title = scene.name;
-        title.style.flex = '1';
-        title.style.minWidth = '0';
-        title.style.overflow = 'hidden';
-        title.style.textOverflow = 'ellipsis';
-        title.style.whiteSpace = 'nowrap';
 
         const actions = document.createElement('div');
         actions.className = 'panel-row';
@@ -771,6 +953,8 @@ export function setupConfigTab(
 
     try {
       const { users } = await api.listUsers();
+      campaignUsers.length = 0;
+      campaignUsers.push(...users);
       for (const member of users) {
         const mRow = document.createElement('div');
         mRow.className = 'vtt-list-item';

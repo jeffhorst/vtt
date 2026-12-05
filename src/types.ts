@@ -8,7 +8,8 @@ export type ToolMode =
   | 'los-door'
   | 'los-secret-door'
   | 'los-erase'
-  | 'place-light';
+  | 'place-light'
+  | 'place-automation';
 
 export type PaintToolMode =
   | 'brush'
@@ -39,6 +40,7 @@ export type PaintObject =
       size: number;
       opacity: number;
       rotation?: number;
+      hiddenFromPlayers?: boolean;
     }
   | {
       id: number;
@@ -51,6 +53,7 @@ export type PaintObject =
       size: number;
       opacity: number;
       rotation?: number;
+      hiddenFromPlayers?: boolean;
     }
   | {
       id: number;
@@ -65,6 +68,7 @@ export type PaintObject =
       size: number;
       opacity: number;
       rotation?: number;
+      hiddenFromPlayers?: boolean;
     }
   | {
       id: number;
@@ -76,11 +80,14 @@ export type PaintObject =
       fontSize: number;
       opacity: number;
       rotation?: number;
+      hiddenFromPlayers?: boolean;
     };
 
 export type FogTool = 'reveal' | 'hide';
 
 export type WallType = 'wall' | 'door';
+
+export type WallDrawMode = 'line' | 'chain' | 'rect' | 'ellipse';
 
 export interface Point {
   x: number;
@@ -105,24 +112,47 @@ export interface WallSegment extends Segment {
   open: boolean;
   secret?: boolean;
   revealed?: boolean;
+  mx?: number | null;
+  my?: number | null;
+  groupId?: string | null;
   version?: number;
 }
 
 export interface DraftWall extends Segment {
   pointerId: number;
   type: WallType;
+  drawMode?: WallDrawMode;
+}
+
+export interface WallChainSession {
+  points: Point[];
+  groupId: string;
+  previewEnd: Point | null;
+}
+
+export interface WallSnapIndicator {
+  x: number;
+  y: number;
+  kind: 'endpoint' | 'segment';
 }
 
 export interface Token {
   id: number;
   ownerId?: number | null;
+  controlledBy?: number[] | null;
   characterId?: number | null;
   x: number;
   y: number;
   color: string;
   label: string;
   size?: number;
+  vision?: TokenVisionSetting | null;
+  hidden?: boolean;
   rotation?: number;
+  avatarUrl?: string | null;
+  avatarX?: number;
+  avatarY?: number;
+  avatarZoom?: number;
   version?: number;
 }
 
@@ -151,6 +181,8 @@ export interface FogState {
 export type AmbientLightLevel = 'bright' | 'normal' | 'dim' | 'darkness';
 
 export type VisionMode = 'normal' | 'low-light' | 'darkvision';
+
+export type TokenVisionSetting = 'auto' | VisionMode;
 
 export type LightKind = 'mundane' | 'light-spell' | 'darkness-spell';
 
@@ -187,6 +219,8 @@ export interface LightingState {
 export interface LosState {
   enabled: boolean;
   peek: boolean;
+  wallSnap?: boolean;
+  wallDrawMode?: WallDrawMode;
 }
 
 export interface ActiveDrag {
@@ -226,7 +260,7 @@ export interface FloatingWindowOptions {
   title?: string;
   x?: number;
   y?: number;
-  w?: number;
+  w?: number | 'auto';
   h?: number | 'auto';
   tabs?: string[];
   rotatable?: boolean;
@@ -241,7 +275,7 @@ export interface FloatingWindowOptions {
 export interface FloatingWindowState {
   x: number;
   y: number;
-  w: number;
+  w: number | 'auto';
   h: number | 'auto';
   rotation: number;
   collapsed: boolean;
@@ -262,6 +296,7 @@ export interface FloatingWindowInstance {
 export interface AccordionSection {
   section: HTMLDivElement;
   body: HTMLDivElement;
+  header: HTMLDivElement;
 }
 
 export type UserRole = 'gm' | 'player';
@@ -363,6 +398,203 @@ export interface SceneData {
   paintObjects?: PaintObject[];
   lighting?: { enabled: boolean; ambient: AmbientLightLevel };
   lights?: LightSource[];
+  automations?: SceneAutomation[];
+}
+
+export type AutomationShapeKind =
+  | 'point'
+  | 'rect'
+  | 'circle'
+  | 'cone'
+  | 'line'
+  | 'attached';
+
+export type AutomationShape =
+  | { kind: 'point'; x: number; y: number; rotation?: number }
+  | {
+      kind: 'rect';
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+      rotation?: number;
+    }
+  | { kind: 'circle'; x: number; y: number; radiusFt: number; rotation?: number }
+  | { kind: 'cone'; x: number; y: number; radiusFt: number; angleRad: number }
+  | {
+      kind: 'line';
+      x1: number;
+      y1: number;
+      x2: number;
+      y2: number;
+      widthFt: number;
+    }
+  | {
+      kind: 'attached';
+      targetType: 'door' | 'token' | 'light';
+      targetId: number;
+      radiusFt: number;
+      rotation?: number;
+    };
+
+export type AutomationTriggerType =
+  | 'manual'
+  | 'touch'
+  | 'action-check'
+  | 'proximity-los'
+  | 'door-interact'
+  | 'combat-turn'
+  | 'chained';
+
+export type AutomationTargetFilter = 'pcs' | 'npcs' | 'all';
+
+export type AutomationCheckRollMode = 'prompt' | 'public-auto' | 'secret-gm';
+
+export interface AutomationCheckConfig {
+  enabled: boolean;
+  checkType: string;
+  dc: number;
+  rollMode: AutomationCheckRollMode;
+  actionLabel?: string;
+  revealOnSuccess?: boolean;
+  disarmOnSuccess?: boolean;
+  halfDamageOnSuccess?: boolean;
+}
+
+export interface AutomationTrigger {
+  type: AutomationTriggerType;
+  touchMode?: 'enter' | 'exit' | 'move-through';
+  targetFilter?: AutomationTargetFilter;
+  interruptMovement?: boolean;
+  proximityFt?: number;
+  requireLos?: boolean;
+  doorId?: number | null;
+  blockDoorOpen?: boolean;
+  turnTiming?: 'turn-start' | 'turn-end' | 'round-start';
+  check?: AutomationCheckConfig;
+}
+
+export type VfxPresetKind =
+  | 'fireball'
+  | 'lightning'
+  | 'poison-cloud'
+  | 'frost-nova'
+  | 'magic-rune'
+  | 'pit-collapse'
+  | 'dart-volley'
+  | 'healing-glow'
+  | 'custom-media';
+
+export type SfxPresetKind =
+  | 'click'
+  | 'explosion'
+  | 'stone-grind'
+  | 'magic-chime'
+  | 'blade-slash'
+  | 'alarm-horn'
+  | 'custom-url';
+
+export type AutomationAudience = 'all' | 'triggering-player' | 'gm-only';
+
+export type AutomationEffectKind =
+  | 'vfx'
+  | 'sfx'
+  | 'reveal-object'
+  | 'handout'
+  | 'codex'
+  | 'chat-damage'
+  | 'lighting-fog'
+  | 'teleport'
+  | 'camera-shake'
+  | 'chain-automation';
+
+export interface AutomationEffect {
+  id: string;
+  kind: AutomationEffectKind;
+  delayMs?: number;
+  // VFX
+  vfxPreset?: VfxPresetKind;
+  mediaUrl?: string;
+  durationMs?: number;
+  persistent?: boolean;
+  radiusFt?: number;
+  color?: string;
+  // SFX
+  sfxPreset?: SfxPresetKind;
+  audioUrl?: string;
+  volume?: number;
+  // Reveal / Mutate Object
+  objectType?: 'door' | 'secret-door' | 'paint' | 'token';
+  targetObjectId?: number | null;
+  objectAction?: 'reveal' | 'hide' | 'toggle' | 'open' | 'close';
+  // Handout
+  handoutTitle?: string;
+  handoutText?: string;
+  handoutImageUrl?: string;
+  audience?: AutomationAudience;
+  // Codex
+  codexQuery?: string;
+  // Chat / Damage
+  chatMessage?: string;
+  damageDice?: string;
+  damageType?: string;
+  applyDamageToToken?: boolean;
+  // Lighting / Fog
+  lightingAction?:
+    | 'toggle-light'
+    | 'enable-light'
+    | 'disable-light'
+    | 'set-ambient'
+    | 'reveal-fog'
+    | 'cover-fog';
+  targetLightId?: number | null;
+  ambientLevel?: AmbientLightLevel;
+  // Teleport
+  teleportX?: number;
+  teleportY?: number;
+  // Camera Shake / Pan
+  panCamera?: boolean;
+  shakeIntensity?: number;
+  shakeDurationMs?: number;
+  // Chain Automation
+  chainAutomationId?: number | null;
+  chainAction?: 'fire' | 'enable' | 'disable' | 'toggle' | 'reset' | 'disarm' | 'arm';
+}
+
+export interface SceneAutomation {
+  id: number;
+  name: string;
+  enabled: boolean;
+  disarmed?: boolean;
+  fired: boolean;
+  firingMode: 'one-shot' | 'per-turn' | 'repeatable';
+  visibility: 'gm-only' | 'spotted' | 'players';
+  spotted?: boolean;
+  color: string;
+  shape: AutomationShape;
+  trigger: AutomationTrigger;
+  effects: AutomationEffect[];
+  failEffects: AutomationEffect[];
+}
+
+export interface ActiveVfxInstance {
+  id: string;
+  x: number;
+  y: number;
+  x2?: number;
+  y2?: number;
+  radiusPx: number;
+  angleRad?: number;
+  preset: VfxPresetKind;
+  mediaUrl?: string;
+  color: string;
+  startTime: number;
+  durationMs: number;
+  persistent?: boolean;
+  automationId?: number;
+  effectId?: string;
+  rectW?: number;
+  rectH?: number;
 }
 
 export interface ChatMessage {
@@ -562,6 +794,10 @@ export interface Pf1eCharacter {
   classes: Pf1eClassEntry[];
   tokenColor: string;
   tokenSize: number;
+  avatarUrl?: string | null;
+  avatarX?: number;
+  avatarY?: number;
+  avatarZoom?: number;
   sourceRuleId?: number | null;
   abilities: {
     base: Record<AbilityKey, number>;
@@ -640,4 +876,54 @@ export interface Pf1eCodexNode {
   sortOrder: number;
   childCount: number;
 }
+
+export type AutomationAssetKind = 'vfx' | 'sfx';
+
+export interface AutomationAsset {
+  id: number;
+  campaignId: number;
+  name: string;
+  kind: AutomationAssetKind;
+  mime: string;
+  url: string;
+  externalUrl: string | null;
+  sizeBytes: number;
+  createdAt: string;
+}
+
+export type HandoutFileKind =
+  | 'folder'
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'text'
+  | 'log'
+  | 'gdoc'
+  | 'gsheet'
+  | 'gslide'
+  | 'pdf'
+  | 'url';
+
+export interface HandoutItem {
+  id: number;
+  campaignId: number;
+  parentId: number | null;
+  nodeType: 'folder' | 'file';
+  fileKind: HandoutFileKind;
+  name: string;
+  mime: string;
+  fileUrl: string | null;
+  externalUrl: string | null;
+  textContent: string | null;
+  sizeBytes: number;
+  visibleToPlayers: boolean;
+  sortOrder: number;
+  tags?: string;
+  linkedMapId?: number | null;
+  linkedAutomationAssetId?: number | null;
+  linkedAvatarFile?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 

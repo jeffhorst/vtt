@@ -1,7 +1,9 @@
-import { draw } from '../renderer';
+import { draw, invalidateLosCache } from '../renderer';
 import {
+  canControlToken,
   lighting,
   lights,
+  resolveTokenVision,
   runtime,
   tokens,
 } from '../state';
@@ -10,6 +12,7 @@ import type {
   AmbientLightLevel,
   LightKind,
   LightPreset,
+  TokenVisionSetting,
   VisionMode,
 } from '../types';
 import { PAINT_PALETTE } from './paintWindow';
@@ -142,10 +145,14 @@ export function populateLightingPanel(
   visionSelect.style.textAlign = 'center';
   visionSelect.style.textAlignLast = 'center';
   visionSelect.innerHTML = `
+    <option value="auto">Auto (Race)</option>
     <option value="normal">Normal</option>
-    <option value="low-light">Low-Light (2x)</option>
+    <option value="low-light" title="Doubles dim light band (e.g. Torch 20-60 ft)">Low-Light</option>
     <option value="darkvision">Darkvision 60ft</option>
   `;
+  const autoVisionOpt = visionSelect.querySelector(
+    'option[value="auto"]'
+  ) as HTMLOptionElement;
 
   headerGrid.append(
     enableLabel,
@@ -373,6 +380,7 @@ export function populateLightingPanel(
   enableBtn.addEventListener('click', () => {
     if (runtime.currentUser?.role !== 'gm') return;
     lighting.enabled = !lighting.enabled;
+    invalidateLosCache();
     sendSyncAction({
       action: 'lighting:update',
       lighting: { enabled: lighting.enabled, ambient: lighting.ambient },
@@ -384,6 +392,7 @@ export function populateLightingPanel(
   ambientSelect.addEventListener('change', () => {
     if (runtime.currentUser?.role !== 'gm') return;
     lighting.ambient = ambientSelect.value as AmbientLightLevel;
+    invalidateLosCache();
     sendSyncAction({
       action: 'lighting:update',
       lighting: { enabled: lighting.enabled, ambient: lighting.ambient },
@@ -392,7 +401,31 @@ export function populateLightingPanel(
   });
 
   visionSelect.addEventListener('change', () => {
-    lighting.visionMode = visionSelect.value as VisionMode;
+    const val = visionSelect.value as TokenVisionSetting;
+    const sel =
+      runtime.selectedTokenId !== null
+        ? tokens.find((t) => t.id === runtime.selectedTokenId) ?? null
+        : null;
+
+    if (sel) {
+      if (!canControlToken(sel)) {
+        syncUI();
+        return;
+      }
+      sel.vision = val === 'auto' ? null : val;
+      invalidateLosCache();
+      sendSyncAction({
+        action: 'token:vision',
+        id: sel.id,
+        vision: val,
+      });
+      syncUI();
+      draw();
+      return;
+    }
+
+    lighting.visionMode = val === 'auto' ? 'normal' : (val as VisionMode);
+    invalidateLosCache();
     draw();
   });
 
@@ -403,7 +436,33 @@ export function populateLightingPanel(
     enableBtn.disabled = !isGm;
     ambientSelect.value = lighting.ambient;
     ambientSelect.disabled = !isGm;
-    visionSelect.value = lighting.visionMode;
+
+    const sel =
+      runtime.selectedTokenId !== null
+        ? tokens.find((t) => t.id === runtime.selectedTokenId) ?? null
+        : null;
+    if (sel) {
+      visionLabel.textContent = 'Vision (Tok)';
+      const savedVision = sel.vision;
+      sel.vision = null;
+      const autoRes = resolveTokenVision(sel);
+      sel.vision = savedVision;
+      const autoLabel =
+        autoRes.darkvisionFt > 0
+          ? `DV ${autoRes.darkvisionFt}ft`
+          : autoRes.lowLight
+          ? 'Low-Light'
+          : 'Normal';
+      autoVisionOpt.textContent = `Auto (${autoLabel})`;
+      visionSelect.value = savedVision ?? 'auto';
+      visionSelect.disabled = !canControlToken(sel);
+    } else {
+      visionLabel.textContent = 'Vision';
+      autoVisionOpt.textContent = 'Auto (Race)';
+      visionSelect.value =
+        lighting.visionMode === 'normal' ? 'auto' : lighting.visionMode;
+      visionSelect.disabled = false;
+    }
 
     for (const [name, btn] of presetBtns) {
       btn.classList.toggle(
@@ -436,6 +495,7 @@ export function populateLightingPanel(
       toggleBtn.classList.toggle('active', l.enabled);
       toggleBtn.addEventListener('click', () => {
         l.enabled = !l.enabled;
+        invalidateLosCache();
         sendSyncAction({ action: 'lights:sync', lights });
         syncUI();
         draw();
@@ -456,6 +516,7 @@ export function populateLightingPanel(
         } else if (runtime.selectedTokenId !== null) {
           l.attachedTokenId = runtime.selectedTokenId;
         }
+        invalidateLosCache();
         sendSyncAction({ action: 'lights:sync', lights });
         syncUI();
         draw();
@@ -469,6 +530,7 @@ export function populateLightingPanel(
         const idx = lights.indexOf(l);
         if (idx !== -1) lights.splice(idx, 1);
         if (runtime.selectedLightId === l.id) runtime.selectedLightId = null;
+        invalidateLosCache();
         sendSyncAction({ action: 'lights:sync', lights });
         syncUI();
         draw();

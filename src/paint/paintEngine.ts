@@ -3,6 +3,7 @@ import { scheduleSave } from '../persistence';
 import { draw } from '../renderer';
 import {
   camera,
+  isEffectiveGmMapView,
   paintCanvas,
   paintCtx,
   paintObjects,
@@ -136,9 +137,11 @@ export function redoPaint(): void {
 
 // --- Paint Object Rendering & Hit Testing ---
 export function renderPaintObjectsToCtx(target: CanvasRenderingContext2D): void {
+  const isGm = isEffectiveGmMapView();
   for (const obj of paintObjects) {
+    if (!isGm && obj.hiddenFromPlayers) continue;
     target.save();
-    target.globalAlpha = obj.opacity;
+    target.globalAlpha = obj.hiddenFromPlayers ? obj.opacity * 0.42 : obj.opacity;
 
     if (obj.rotation) {
       const b = getPaintObjectBounds(obj);

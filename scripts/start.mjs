@@ -37,21 +37,24 @@ if (fs.existsSync(PIDS_FILE)) {
   }
 }
 
-function spawnDetached(command, args, logName) {
+function spawnDetached(scriptPath, args, logName) {
   const logPath = path.join(DATA_DIR, logName);
   const outFd = fs.openSync(logPath, 'a');
-  const child = spawn(command, args, {
+  const child = spawn(process.execPath, [scriptPath, ...args], {
     cwd: ROOT,
     detached: true,
-    shell: process.platform === 'win32',
+    windowsHide: true,
     stdio: ['ignore', outFd, outFd],
   });
   child.unref();
   return child.pid;
 }
 
-const serverPid = spawnDetached('npx', ['tsx', 'server/index.ts'], 'server.log');
-const vitePid = spawnDetached('npx', ['vite'], 'vite.log');
+const tsxCli = path.join(ROOT, 'node_modules', 'tsx', 'dist', 'cli.mjs');
+const viteCli = path.join(ROOT, 'node_modules', 'vite', 'bin', 'vite.js');
+
+const serverPid = spawnDetached(tsxCli, ['watch', 'server/index.ts'], 'server.log');
+const vitePid = spawnDetached(viteCli, [], 'vite.log');
 
 fs.writeFileSync(
   PIDS_FILE,

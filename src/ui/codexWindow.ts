@@ -11,16 +11,103 @@ import { createFloatingWindow } from './floatingWindow';
 
 export interface CodexController {
   win: FloatingWindowInstance;
-  refresh: () => Promise<void>;
+  refresh: (scrollToPath?: string, invalidateCache?: boolean) => Promise<void>;
   openRule: (idOrSlug: number | string) => Promise<void>;
+  onArchiveCreated: (ruleId: number, nodePath: string) => Promise<void>;
 }
 
-function populateSanitizedHtml(target: HTMLElement, rawHtml: string): void {
+function makeHeadingsCollapsible(root: HTMLElement): void {
+  const HEADING_LEVEL: Record<string, number> = {
+    H2: 2,
+    H3: 3,
+    H4: 4,
+    H5: 5,
+    H6: 6,
+  };
+
+  function processContainer(container: HTMLElement): void {
+    const children = Array.from(container.childNodes);
+    const hasHeadingChild = children.some(
+      (n) => n.nodeType === 1 && HEADING_LEVEL[(n as HTMLElement).tagName]
+    );
+
+    if (!hasHeadingChild) {
+      for (const n of children) {
+        if (n.nodeType === 1) {
+          const el = n as HTMLElement;
+          if (!el.classList.contains('breadcrumbs') && el.id !== 'toc_container') {
+            processContainer(el);
+          }
+        }
+      }
+      return;
+    }
+
+    // Find the highest-level (smallest number) heading tag among direct children
+    let minLevel = 7;
+    for (const n of children) {
+      if (n.nodeType === 1) {
+        const lvl = HEADING_LEVEL[(n as HTMLElement).tagName];
+        if (lvl && lvl < minLevel) minLevel = lvl;
+      }
+    }
+
+    const fragment = document.createDocumentFragment();
+    let currentBody: HTMLDivElement | null = null;
+
+    for (const node of children) {
+      const el = node.nodeType === 1 ? (node as HTMLElement) : null;
+      const lvl = el ? HEADING_LEVEL[el.tagName] : undefined;
+
+      if (el && lvl === minLevel) {
+        const sec = document.createElement('div');
+        sec.className = 'codex-sec collapsed';
+
+        const chevron = document.createElement('span');
+        chevron.className = 'codex-sec-chevron';
+        chevron.textContent = '▸';
+        el.classList.add('codex-sec-heading');
+        el.prepend(chevron);
+
+        const body = document.createElement('div');
+        body.className = 'codex-sec-body';
+
+        el.addEventListener('click', (e) => {
+          if ((e.target as HTMLElement | null)?.closest('a')) return;
+          const isCollapsed = sec.classList.toggle('collapsed');
+          chevron.textContent = isCollapsed ? '▸' : '▾';
+        });
+
+        sec.append(el, body);
+        fragment.appendChild(sec);
+        currentBody = body;
+      } else if (currentBody) {
+        currentBody.appendChild(node);
+      } else {
+        fragment.appendChild(node);
+      }
+    }
+
+    container.replaceChildren(fragment);
+
+    // Recursively process any sub-headings inside each created section body
+    for (const secBody of Array.from(
+      container.querySelectorAll<HTMLElement>(':scope > .codex-sec > .codex-sec-body')
+    )) {
+      processContainer(secBody);
+    }
+  }
+
+  processContainer(root);
+}
+
+export function populateSanitizedHtml(target: HTMLElement, rawHtml: string): void {
   const doc = new DOMParser().parseFromString(rawHtml, 'text/html');
   doc
     .querySelectorAll('script, style, iframe, object, embed, form')
     .forEach((el) => el.remove());
   target.replaceChildren(...Array.from(doc.body.childNodes));
+  makeHeadingsCollapsible(target);
 }
 
 function formatAbilityMods(mods: Record<string, number>, anyPlus?: number): string {
@@ -36,6 +123,7 @@ function formatAbilityMods(mods: Record<string, number>, anyPlus?: number): stri
 export function createCodexWindow(callbacks: {
   onPostToChat: () => Promise<void>;
   onApplyRule?: (rule: Pf1eRuleDetail) => void;
+  onImportBestiary?: (rule: Pf1eRuleDetail, category: 'npc' | 'mob') => Promise<void>;
   onClose?: () => void;
 }): CodexController {
   const win = createFloatingWindow({
@@ -55,10 +143,10 @@ export function createCodexWindow(callbacks: {
   win.body.classList.add('codex-body');
 
   const controlsRow = document.createElement('div');
-  controlsRow.className = 'panel-row';
-  controlsRow.style.gap = '6px';
-  controlsRow.style.justifyContent = 'flex-start';
-  controlsRow.style.flexShrink = '0';
+  controlsRow.className = 'codex-toolbar';
+
+  const navGroup = document.createElement('div');
+  navGroup.className = 'panel-row codex-nav-group';
 
   const backBtn = document.createElement('button');
   backBtn.type = 'button';
@@ -66,7 +154,6 @@ export function createCodexWindow(callbacks: {
   backBtn.textContent = '◀';
   backBtn.title = 'Back';
   backBtn.disabled = true;
-  backBtn.style.flexShrink = '0';
 
   const fwdBtn = document.createElement('button');
   fwdBtn.type = 'button';
@@ -74,35 +161,67 @@ export function createCodexWindow(callbacks: {
   fwdBtn.textContent = '▶';
   fwdBtn.title = 'Forward';
   fwdBtn.disabled = true;
-  fwdBtn.style.flexShrink = '0';
 
   const homeBtn = document.createElement('button');
   homeBtn.type = 'button';
   homeBtn.className = 'mini-btn';
   homeBtn.textContent = 'Home';
   homeBtn.title = 'Codex Home';
-  homeBtn.style.flexShrink = '0';
 
-  const categorySelect = document.createElement('select');
-  categorySelect.className = 'vtt-select';
-  categorySelect.style.width = '150px';
-  categorySelect.style.flexShrink = '0';
-  categorySelect.innerHTML = '<option value="">All Categories</option>';
+  navGroup.append(backBtn, fwdBtn, homeBtn);
+
+  const CODEX_FONT_KEY = 'vtt-codex-font-size';
+  let savedFontSize = 13;
+  try {
+    const rawFs = Number(localStorage.getItem(CODEX_FONT_KEY));
+    if (Number.isFinite(rawFs) && rawFs >= 10 && rawFs <= 24) {
+      savedFontSize = rawFs;
+    }
+  } catch {
+    // ignore storage errors
+  }
+
+  const fontGroup = document.createElement('div');
+  fontGroup.className = 'panel-row codex-font-group';
+  fontGroup.title = 'Codex text size';
+
+  const fontLabel = document.createElement('span');
+  fontLabel.className = 'panel-label';
+  fontLabel.textContent = 'Aa';
+  fontLabel.style.fontSize = '13px';
+
+  const fontSlider = document.createElement('input');
+  fontSlider.type = 'range';
+  fontSlider.min = '10';
+  fontSlider.max = '24';
+  fontSlider.step = '1';
+  fontSlider.value = String(savedFontSize);
+  fontSlider.className = 'paint-slider';
+  fontSlider.style.width = '84px';
+
+  const fontVal = document.createElement('span');
+  fontVal.className = 'vtt-status-text';
+  fontVal.style.minWidth = '28px';
+  fontVal.style.textAlign = 'right';
+  fontVal.textContent = `${savedFontSize}px`;
+
+  fontGroup.append(fontLabel, fontSlider, fontVal);
+
+  const searchGroup = document.createElement('div');
+  searchGroup.className = 'panel-row codex-search-group';
 
   const searchInput = document.createElement('input');
   searchInput.type = 'text';
   searchInput.className = 'vtt-input';
-  searchInput.placeholder = 'Search PF1e rules, races, spells, feats...';
-  searchInput.style.width = '150px';
-  searchInput.style.flexShrink = '0';
+  searchInput.style.width = '140px';
 
   const searchBtn = document.createElement('button');
   searchBtn.type = 'button';
   searchBtn.className = 'mini-btn';
   searchBtn.textContent = 'Search';
-  searchBtn.style.flexShrink = '0';
 
-  controlsRow.append(backBtn, fwdBtn, homeBtn, categorySelect, searchInput, searchBtn);
+  searchGroup.append(searchInput, searchBtn);
+  controlsRow.append(navGroup, fontGroup, searchGroup);
 
   const split = document.createElement('div');
   split.className = 'codex-split';
@@ -118,7 +237,19 @@ export function createCodexWindow(callbacks: {
 
   const readerPane = document.createElement('div');
   readerPane.className = 'codex-reader';
+  readerPane.style.fontSize = `${savedFontSize}px`;
   readerPane.textContent = 'Select a rule entry to read.';
+
+  fontSlider.addEventListener('input', () => {
+    const px = Number(fontSlider.value) || 13;
+    readerPane.style.fontSize = `${px}px`;
+    fontVal.textContent = `${px}px`;
+    try {
+      localStorage.setItem(CODEX_FONT_KEY, String(px));
+    } catch {
+      // ignore storage errors
+    }
+  });
 
   split.append(listPane, splitter, readerPane);
   win.body.append(controlsRow, split);
@@ -163,7 +294,6 @@ export function createCodexWindow(callbacks: {
   let activeRuleId: number | null = null;
   let activeNodePath: string | null = null;
   let isHomeActive = false;
-  let categoriesLoaded = false;
   let searchTimer: ReturnType<typeof setTimeout> | undefined;
   const nodeCache = new Map<string, Pf1eCodexNode[]>();
   const expandedPaths = new Set<string>();
@@ -260,41 +390,6 @@ export function createCodexWindow(callbacks: {
 
   syncNavButtons();
 
-  const CATEGORY_TO_TREE_KEY: Record<string, string> = {
-    'basics-ability-scores': 'basics',
-    races: 'races',
-    traits: 'traits',
-    classes: 'classes',
-    feats: 'feats',
-    skills: 'skills',
-    equipment: 'equipment',
-    'magic-items': 'magic-items',
-    magic: 'magic',
-    bestiary: 'bestiary',
-    gamemastering: 'gamemastering',
-    'alternative-rule-systems': 'alternative-rule-systems',
-    'alignment-description': 'basics/alignment-description',
-  };
-
-  async function loadCategories(): Promise<void> {
-    if (!runtime.currentUser) return;
-    try {
-      const { categories } = await api.listPf1eCategories();
-      const prev = categorySelect.value;
-      categorySelect.innerHTML = '<option value="">All Categories</option>';
-      for (const c of categories) {
-        const opt = document.createElement('option');
-        opt.value = c.category;
-        opt.textContent = `${c.category} (${c.count})`;
-        categorySelect.appendChild(opt);
-      }
-      categorySelect.value = prev;
-      categoriesLoaded = true;
-    } catch {
-      // ignore if not signed in yet
-    }
-  }
-
   function renderRuleDetail(rule: Pf1eRuleDetail, pushHistory = true): void {
     isHomeActive = false;
     activeRuleId = rule.id;
@@ -321,7 +416,133 @@ export function createCodexWindow(callbacks: {
     catBadge.textContent = rule.category;
 
     titleWrap.append(titleEl, catBadge);
-    header.appendChild(titleWrap);
+    if (rule.category === 'bestiary' && (runtime.currentUser?.role === 'gm' || runtime.currentUser?.isAdmin)) {
+      header.style.flexDirection = 'row';
+      header.style.justifyContent = 'space-between';
+      header.style.alignItems = 'flex-start';
+      header.style.gap = '8px';
+
+      const bestiaryBtns = document.createElement('div');
+      bestiaryBtns.className = 'panel-row';
+      bestiaryBtns.style.gap = '6px';
+      bestiaryBtns.style.flexShrink = '0';
+
+      for (const [cat, label] of [
+        ['npc', '+ NPC'],
+        ['mob', '+ Mob'],
+      ] as const) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'mini-btn';
+        btn.textContent = label;
+        btn.title = `Create ${cat.toUpperCase()} in Menu > Actors from this Bestiary entry`;
+        btn.addEventListener('click', async () => {
+          btn.disabled = true;
+          const prev = btn.textContent;
+          btn.textContent = '...';
+          try {
+            if (callbacks.onImportBestiary) {
+              await callbacks.onImportBestiary(rule, cat);
+            } else {
+              await api.importBestiaryCharacter(rule.id, cat);
+            }
+            btn.textContent = 'Added ✓';
+            setTimeout(() => {
+              btn.textContent = prev;
+              btn.disabled = false;
+            }, 900);
+          } catch {
+            btn.textContent = prev;
+            btn.disabled = false;
+          }
+        });
+        bestiaryBtns.appendChild(btn);
+      }
+
+      header.append(titleWrap, bestiaryBtns);
+    } else if (
+      rule.category === 'archive' &&
+      (runtime.currentUser?.role === 'gm' || runtime.currentUser?.isAdmin)
+    ) {
+      header.style.flexDirection = 'row';
+      header.style.justifyContent = 'space-between';
+      header.style.alignItems = 'flex-start';
+      header.style.gap = '8px';
+
+      const archiveId = Math.abs(rule.id);
+      const archBtns = document.createElement('div');
+      archBtns.className = 'panel-row';
+      archBtns.style.gap = '6px';
+      archBtns.style.flexShrink = '0';
+
+      const renameBtn = document.createElement('button');
+      renameBtn.type = 'button';
+      renameBtn.className = 'mini-btn';
+      renameBtn.textContent = 'Rename';
+      renameBtn.addEventListener('click', () => {
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.className = 'vtt-input';
+        input.style.minWidth = '180px';
+        input.value = rule.title;
+
+        let done = false;
+        const finish = async (save: boolean) => {
+          if (done) return;
+          done = true;
+          const next = input.value.trim();
+          if (save && next && next !== rule.title) {
+            try {
+              await api.renameChatArchive(archiveId, next);
+              rule.title = next;
+              await refresh(undefined, true);
+            } catch {
+              // ignore rename error
+            }
+          }
+          renderRuleDetail(rule, false);
+        };
+
+        input.addEventListener('keydown', (ev) => {
+          if (ev.key === 'Enter') {
+            ev.preventDefault();
+            void finish(true);
+          } else if (ev.key === 'Escape') {
+            void finish(false);
+          }
+        });
+        input.addEventListener('blur', () => {
+          void finish(true);
+        });
+
+        titleWrap.replaceChild(input, titleEl);
+        input.focus();
+        input.select();
+      });
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'btn-danger-x';
+      delBtn.textContent = 'Delete';
+      delBtn.title = 'Delete this archived session';
+      delBtn.addEventListener('click', async () => {
+        delBtn.disabled = true;
+        try {
+          await api.deleteChatArchive(archiveId);
+          activeRuleId = null;
+          activeNodePath = 'archive';
+          await refresh('archive', true);
+          renderArchiveSectionOverview();
+        } catch {
+          delBtn.disabled = false;
+        }
+      });
+
+      archBtns.append(renameBtn, delBtn);
+      header.append(titleWrap, archBtns);
+    } else {
+      header.appendChild(titleWrap);
+    }
     readerPane.appendChild(header);
 
     const structured = rule.structured as Partial<Pf1eRaceStructured>;
@@ -387,13 +608,73 @@ export function createCodexWindow(callbacks: {
           const targetEl =
             content.querySelector<HTMLElement>(`[id="${CSS.escape(targetId)}"]`) ??
             content.querySelector<HTMLElement>(`[name="${CSS.escape(targetId)}"]`);
-          targetEl?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          if (targetEl) {
+            let cur: HTMLElement | null = targetEl;
+            while (cur && cur !== content) {
+              if (cur.classList.contains('codex-sec')) {
+                cur.classList.remove('collapsed');
+                const ch = cur.querySelector<HTMLElement>(':scope > .codex-sec-heading > .codex-sec-chevron');
+                if (ch) ch.textContent = '▾';
+              }
+              cur = cur.parentElement;
+            }
+            targetEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }
         }
       }
     });
 
     readerPane.appendChild(content);
     readerPane.scrollTop = 0;
+  }
+
+  function renderArchiveSectionOverview(): void {
+    isHomeActive = false;
+    activeRuleId = null;
+    activeNodePath = 'archive';
+    readerPane.textContent = '';
+
+    const header = document.createElement('div');
+    header.className = 'codex-reader-header';
+    const titleEl = document.createElement('h3');
+    titleEl.className = 'codex-reader-title';
+    titleEl.textContent = 'Game Night Archives';
+    header.appendChild(titleEl);
+    readerPane.appendChild(header);
+
+    const children = nodeCache.get('archive') ?? [];
+    if (children.length === 0) {
+      const empty = document.createElement('p');
+      empty.className = 'vtt-status-text';
+      empty.textContent =
+        'No archived sessions yet. Click Archive in Menu > Chat to save a game night chat log here.';
+      readerPane.appendChild(empty);
+      return;
+    }
+
+    const list = document.createElement('div');
+    list.className = 'vtt-list';
+    for (const child of children) {
+      const row = document.createElement('div');
+      row.className = 'vtt-list-item';
+      row.style.cursor = 'pointer';
+      const lbl = document.createElement('span');
+      lbl.className = 'u-truncate';
+      lbl.textContent = child.label;
+      const badge = document.createElement('span');
+      badge.className = 'vtt-badge';
+      badge.textContent = 'Open';
+      row.append(lbl, badge);
+      row.addEventListener('click', () => {
+        if (child.ruleId !== null) {
+          activeNodePath = child.nodePath;
+          void openRuleByIdOrSlug(child.ruleId);
+          void renderAccordionTree();
+        }
+      });
+      list.appendChild(row);
+    }
+    readerPane.appendChild(list);
   }
 
   async function openHomePage(pushHistory = true): Promise<void> {
@@ -429,34 +710,22 @@ export function createCodexWindow(callbacks: {
       );
 
       const grid = document.createElement('div');
-      grid.style.display = 'grid';
-      grid.style.gridTemplateColumns = 'repeat(auto-fill, minmax(220px, 1fr))';
-      grid.style.gap = '10px';
-      grid.style.marginTop = '6px';
+      grid.className = 'codex-home-grid';
 
       roots.forEach((root, idx) => {
         const card = document.createElement('div');
-        card.className = 'lobby-subcard';
-        card.style.padding = '8px 10px';
-        card.style.display = 'flex';
-        card.style.flexDirection = 'column';
-        card.style.gap = '6px';
+        card.className = 'lobby-subcard codex-home-card';
 
         const headingBtn = document.createElement('button');
         headingBtn.type = 'button';
-        headingBtn.style.background = 'none';
-        headingBtn.style.border = 'none';
-        headingBtn.style.padding = '0';
-        headingBtn.style.textAlign = 'left';
-        headingBtn.style.cursor = 'pointer';
-        headingBtn.style.color = 'var(--text-gold)';
-        headingBtn.style.fontWeight = '700';
-        headingBtn.style.fontSize = '13px';
+        headingBtn.className = 'codex-home-heading';
         headingBtn.textContent = root.label;
         headingBtn.addEventListener('click', () => {
           activeNodePath = root.nodePath;
           expandedPaths.add(root.nodePath);
-          if (root.ruleId !== null) {
+          if (root.nodePath === 'archive') {
+            renderArchiveSectionOverview();
+          } else if (root.ruleId !== null) {
             void openRuleByIdOrSlug(root.ruleId);
           }
           void renderAccordionTree(root.nodePath);
@@ -466,27 +735,13 @@ export function createCodexWindow(callbacks: {
         const children = sublayers[idx] ?? [];
         if (children.length > 0) {
           const list = document.createElement('div');
-          list.style.display = 'flex';
-          list.style.flexDirection = 'column';
-          list.style.gap = '3px';
+          list.className = 'codex-tree-children';
 
           for (const child of children) {
             const link = document.createElement('button');
             link.type = 'button';
-            link.style.background = 'none';
-            link.style.border = 'none';
-            link.style.padding = '1px 0';
-            link.style.textAlign = 'left';
-            link.style.cursor = 'pointer';
-            link.style.color = 'var(--text-main)';
-            link.style.fontSize = '12px';
+            link.className = 'codex-home-link';
             link.textContent = `• ${child.label}`;
-            link.addEventListener('mouseenter', () => {
-              link.style.color = 'var(--text-gold)';
-            });
-            link.addEventListener('mouseleave', () => {
-              link.style.color = 'var(--text-main)';
-            });
             link.addEventListener('click', () => {
               activeNodePath = child.nodePath;
               expandedPaths.add(root.nodePath);
@@ -579,13 +834,6 @@ export function createCodexWindow(callbacks: {
       label.textContent = node.label;
       row.appendChild(label);
 
-      if (depth > 0 && node.isFolder && node.childCount > 0) {
-        const countBadge = document.createElement('span');
-        countBadge.className = 'vtt-badge codex-tree-count';
-        countBadge.textContent = String(node.childCount);
-        row.appendChild(countBadge);
-      }
-
       row.addEventListener('click', async () => {
         activeNodePath = node.nodePath;
         if (node.isFolder) {
@@ -597,7 +845,9 @@ export function createCodexWindow(callbacks: {
               await loadTreeChildren(node.nodePath).catch(() => {});
             }
           }
-          if (node.ruleId !== null) {
+          if (node.nodePath === 'archive') {
+            renderArchiveSectionOverview();
+          } else if (node.ruleId !== null) {
             void openRuleByIdOrSlug(node.ruleId);
           }
           await renderAccordionTree();
@@ -631,7 +881,16 @@ export function createCodexWindow(callbacks: {
         const childrenWrap = document.createElement('div');
         childrenWrap.className = 'codex-tree-children';
         if (children) {
-          renderTreeNodes(children, childrenWrap, depth + 1);
+          if (children.length === 0 && node.nodePath === 'archive') {
+            const emptyEl = document.createElement('div');
+            emptyEl.className = 'vtt-status-text';
+            emptyEl.style.padding = '4px 10px';
+            emptyEl.style.paddingLeft = `${24 + depth * 14}px`;
+            emptyEl.textContent = 'No archived sessions yet';
+            childrenWrap.appendChild(emptyEl);
+          } else {
+            renderTreeNodes(children, childrenWrap, depth + 1);
+          }
         } else {
           const loadingEl = document.createElement('div');
           loadingEl.className = 'vtt-status-text';
@@ -711,12 +970,8 @@ export function createCodexWindow(callbacks: {
       if (r.id === activeRuleId) item.classList.add('active');
 
       const title = document.createElement('span');
+      title.className = 'u-truncate';
       title.textContent = r.title;
-      title.style.flex = '1';
-      title.style.minWidth = '0';
-      title.style.overflow = 'hidden';
-      title.style.textOverflow = 'ellipsis';
-      title.style.whiteSpace = 'nowrap';
 
       const badge = document.createElement('span');
       badge.className = 'vtt-badge';
@@ -735,26 +990,38 @@ export function createCodexWindow(callbacks: {
     }
   }
 
-  async function refresh(scrollToPath?: string): Promise<void> {
+  async function refresh(
+    scrollToPath?: string,
+    invalidateCache = false
+  ): Promise<void> {
     if (!runtime.currentUser) {
       listPane.textContent = 'Sign in to browse the PF1e Codex.';
       return;
     }
-    if (!categoriesLoaded) {
-      void loadCategories();
+    if (invalidateCache) {
+      nodeCache.clear();
+      await loadTreeChildren('');
+      await Promise.all(
+        Array.from(expandedPaths).map((p) =>
+          loadTreeChildren(p).catch(() => [] as Pf1eCodexNode[])
+        )
+      );
     }
     const q = searchInput.value.trim();
     try {
       if (!q) {
         await renderAccordionTree(scrollToPath);
-        if (activeRuleId === null && !isHomeActive) {
+        if (invalidateCache && isHomeActive) {
+          await openHomePage(false);
+        } else if (invalidateCache && activeNodePath === 'archive' && activeRuleId === null) {
+          renderArchiveSectionOverview();
+        } else if (activeRuleId === null && !isHomeActive && activeNodePath !== 'archive') {
           await openHomePage(true);
         }
         return;
       }
       const { rules, total } = await api.searchPf1eRules({
         q,
-        category: categorySelect.value || undefined,
         limit: 60,
       });
       renderResults(rules, total);
@@ -783,29 +1050,21 @@ export function createCodexWindow(callbacks: {
 
   searchBtn.addEventListener('click', triggerSearchNow);
 
-  categorySelect.addEventListener('change', async () => {
-    if (!searchInput.value.trim() && categorySelect.value) {
-      const treeKey =
-        CATEGORY_TO_TREE_KEY[categorySelect.value] ?? categorySelect.value;
-      if (treeKey.includes('/')) {
-        const parentKey = treeKey.split('/')[0];
-        expandedPaths.add(parentKey);
-        await loadTreeChildren(parentKey).catch(() => {});
-      }
-      expandedPaths.add(treeKey);
-      await loadTreeChildren(treeKey).catch(() => {});
-      await refresh(treeKey);
-      return;
-    }
-    triggerSearchNow();
-  });
-
   return {
     win,
     refresh,
     openRule: async (idOrSlug: number | string) => {
       win.setOpen(true);
       await openRuleByIdOrSlug(idOrSlug);
+    },
+    onArchiveCreated: async (ruleId: number, nodePath: string) => {
+      expandedPaths.add('archive');
+      activeNodePath = nodePath;
+      await refresh(nodePath, true);
+      if (win.state.open) {
+        await openRuleByIdOrSlug(ruleId);
+        await renderAccordionTree(nodePath);
+      }
     },
   };
 }

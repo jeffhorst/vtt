@@ -1,13 +1,23 @@
+import {
+  feetToWorldPx,
+  getAutomationRotationRad,
+  resolveAutomationOrigin,
+  setAutomationRotationRad,
+} from './automations/automationEngine';
 import { getPaintObjectBounds, pushPaintHistory } from './paint/paintEngine';
 import {
+  automations,
   camera,
+  canControlToken,
   getTokenRadius,
+  grid,
+  isEffectiveGmMapView,
   paintObjects,
+  rulesConfig,
   runtime,
   tokens,
-  walls,
 } from './state';
-import type { PaintObject, Token, WallSegment } from './types';
+import type { AutomationShape, PaintObject, Token } from './types';
 
 export type GizmoHandleType = 'rotate' | 'nw' | 'ne' | 'sw' | 'se';
 
@@ -22,7 +32,7 @@ export interface GizmoBox {
 export function getSelectedGizmoBox(): GizmoBox | null {
   if (runtime.selectedTokenId !== null) {
     const t = tokens.find((tok) => tok.id === runtime.selectedTokenId);
-    if (!t) return null;
+    if (!t || !canControlToken(t)) return null;
     const r = t.size ?? getTokenRadius();
     return {
       cx: t.x,
@@ -46,19 +56,44 @@ export function getSelectedGizmoBox(): GizmoBox | null {
     };
   }
 
-  if (runtime.selectedWallId !== null) {
-    const w = walls.find((seg) => seg.id === runtime.selectedWallId);
-    if (!w) return null;
-    const cx = (w.x1 + w.x2) / 2;
-    const cy = (w.y1 + w.y2) / 2;
-    const len = Math.hypot(w.x2 - w.x1, w.y2 - w.y1);
-    return {
-      cx,
-      cy,
-      hw: Math.max(10, len / 2),
-      hh: 10 / camera.zoom,
-      rotation: Math.atan2(w.y2 - w.y1, w.x2 - w.x1),
-    };
+  if (runtime.selectedAutomationId !== null && isEffectiveGmMapView()) {
+    const auto = automations.find((a) => a.id === runtime.selectedAutomationId);
+    if (!auto) return null;
+    const sh = auto.shape;
+    const origin = resolveAutomationOrigin(sh);
+    const rotation = getAutomationRotationRad(sh);
+
+    if (sh.kind === 'point') {
+      const half = grid.size * 0.48;
+      return { cx: sh.x, cy: sh.y, hw: half, hh: half, rotation };
+    }
+    if (sh.kind === 'rect') {
+      return {
+        cx: sh.x + sh.w / 2,
+        cy: sh.y + sh.h / 2,
+        hw: Math.max(12, Math.abs(sh.w) / 2),
+        hh: Math.max(12, Math.abs(sh.h) / 2),
+        rotation,
+      };
+    }
+    if (sh.kind === 'circle' || sh.kind === 'cone' || sh.kind === 'attached') {
+      const r = Math.max(grid.size * 0.48, feetToWorldPx(sh.radiusFt || 5));
+      return { cx: origin.x, cy: origin.y, hw: r, hh: r, rotation };
+    }
+    if (sh.kind === 'line') {
+      const halfLen = Math.max(
+        16,
+        Math.hypot(sh.x2 - sh.x1, sh.y2 - sh.y1) / 2
+      );
+      const halfW = Math.max(10, feetToWorldPx(sh.widthFt || 5) / 2);
+      return {
+        cx: origin.x,
+        cy: origin.y,
+        hw: halfLen,
+        hh: halfW,
+        rotation,
+      };
+    }
   }
 
   return null;
@@ -79,6 +114,13 @@ function toLocal(
     lx: dx * cos - dy * sin,
     ly: dx * sin + dy * cos,
   };
+}
+
+function canResizeSelectedObject(): boolean {
+  if (runtime.selectedTokenId !== null) {
+    return isEffectiveGmMapView();
+  }
+  return true;
 }
 
 export function drawSelectionGizmo(ctx: CanvasRenderingContext2D): void {
@@ -117,28 +159,30 @@ export function drawSelectionGizmo(ctx: CanvasRenderingContext2D): void {
   ctx.fill();
   ctx.stroke();
 
-  // 4 Corner resize handles
-  const corners: Array<[number, number]> = [
-    [-hw, -hh],
-    [hw, -hh],
-    [-hw, hh],
-    [hw, hh],
-  ];
-  for (const [cx, cy] of corners) {
-    ctx.fillStyle = '#ffffff';
-    ctx.strokeStyle = '#1a1d24';
-    ctx.fillRect(
-      cx - handleSize / 2,
-      cy - handleSize / 2,
-      handleSize,
-      handleSize
-    );
-    ctx.strokeRect(
-      cx - handleSize / 2,
-      cy - handleSize / 2,
-      handleSize,
-      handleSize
-    );
+  // 4 Corner resize handles (GM only for tokens)
+  if (canResizeSelectedObject()) {
+    const corners: Array<[number, number]> = [
+      [-hw, -hh],
+      [hw, -hh],
+      [-hw, hh],
+      [hw, hh],
+    ];
+    for (const [cx, cy] of corners) {
+      ctx.fillStyle = '#ffffff';
+      ctx.strokeStyle = '#1a1d24';
+      ctx.fillRect(
+        cx - handleSize / 2,
+        cy - handleSize / 2,
+        handleSize,
+        handleSize
+      );
+      ctx.strokeRect(
+        cx - handleSize / 2,
+        cy - handleSize / 2,
+        handleSize,
+        handleSize
+      );
+    }
   }
 
   ctx.restore();
@@ -156,7 +200,7 @@ export function hitTestGizmoHandle(
   const hw = box.hw + pad;
   const hh = box.hh + pad;
   const rotDist = 24 * invZoom;
-  const hitR = 12 * invZoom;
+  const hitR = 14 * invZoom;
 
   const { lx, ly } = toLocal(wx, wy, box.cx, box.cy, box.rotation);
 
@@ -164,15 +208,17 @@ export function hitTestGizmoHandle(
     return 'rotate';
   }
 
-  const corners: Array<[GizmoHandleType, number, number]> = [
-    ['nw', -hw, -hh],
-    ['ne', hw, -hh],
-    ['sw', -hw, hh],
-    ['se', hw, hh],
-  ];
-  for (const [name, cx, cy] of corners) {
-    if (Math.hypot(lx - cx, ly - cy) <= hitR) {
-      return name;
+  if (canResizeSelectedObject()) {
+    const corners: Array<[GizmoHandleType, number, number]> = [
+      ['nw', -hw, -hh],
+      ['ne', hw, -hh],
+      ['sw', -hw, hh],
+      ['se', hw, hh],
+    ];
+    for (const [name, cx, cy] of corners) {
+      if (Math.hypot(lx - cx, ly - cy) <= hitR) {
+        return name;
+      }
     }
   }
 
@@ -182,7 +228,7 @@ export function hitTestGizmoHandle(
 export interface GizmoDragSession {
   pointerId: number;
   handle: GizmoHandleType;
-  targetKind: 'token' | 'paint' | 'wall';
+  targetKind: 'token' | 'paint' | 'automation';
   targetId: number;
   cx: number;
   cy: number;
@@ -191,8 +237,8 @@ export interface GizmoDragSession {
   origRotation: number;
   startAngle: number;
   snapshotPaint?: PaintObject;
-  snapshotWall?: WallSegment;
   snapshotToken?: Token;
+  snapshotAutomationShape?: AutomationShape;
 }
 
 export function startGizmoDrag(
@@ -207,6 +253,7 @@ export function startGizmoDrag(
   const startAngle = Math.atan2(wy - box.cy, wx - box.cx);
 
   if (runtime.selectedTokenId !== null) {
+    if (handle !== 'rotate' && !isEffectiveGmMapView()) return null;
     const t = tokens.find((tok) => tok.id === runtime.selectedTokenId);
     if (!t) return null;
     return {
@@ -243,21 +290,23 @@ export function startGizmoDrag(
     };
   }
 
-  if (runtime.selectedWallId !== null) {
-    const w = walls.find((seg) => seg.id === runtime.selectedWallId);
-    if (!w) return null;
+  if (runtime.selectedAutomationId !== null && isEffectiveGmMapView()) {
+    const auto = automations.find((a) => a.id === runtime.selectedAutomationId);
+    if (!auto) return null;
     return {
       pointerId,
       handle,
-      targetKind: 'wall',
-      targetId: w.id,
+      targetKind: 'automation',
+      targetId: auto.id,
       cx: box.cx,
       cy: box.cy,
       origHw: box.hw,
       origHh: box.hh,
       origRotation: box.rotation,
       startAngle,
-      snapshotWall: { ...w },
+      snapshotAutomationShape: JSON.parse(
+        JSON.stringify(auto.shape)
+      ) as AutomationShape,
     };
   }
 
@@ -279,15 +328,9 @@ export function updateGizmoDrag(
     } else if (session.targetKind === 'paint') {
       const obj = paintObjects.find((o) => o.id === session.targetId);
       if (obj) obj.rotation = nextRot;
-    } else if (session.targetKind === 'wall') {
-      const w = walls.find((seg) => seg.id === session.targetId);
-      if (w) {
-        const halfLen = session.origHw;
-        w.x1 = session.cx - Math.cos(nextRot) * halfLen;
-        w.y1 = session.cy - Math.sin(nextRot) * halfLen;
-        w.x2 = session.cx + Math.cos(nextRot) * halfLen;
-        w.y2 = session.cy + Math.sin(nextRot) * halfLen;
-      }
+    } else if (session.targetKind === 'automation') {
+      const auto = automations.find((a) => a.id === session.targetId);
+      if (auto) setAutomationRotationRad(auto.shape, nextRot);
     }
     return;
   }
@@ -308,15 +351,6 @@ export function updateGizmoDrag(
     const t = tokens.find((tok) => tok.id === session.targetId);
     if (t) {
       t.size = Math.max(10, Math.min(256, session.origHw * uniformScale));
-    }
-  } else if (session.targetKind === 'wall' && session.snapshotWall) {
-    const w = walls.find((seg) => seg.id === session.targetId);
-    if (w) {
-      const halfLen = Math.max(10, session.origHw * scaleX);
-      w.x1 = session.cx - Math.cos(session.origRotation) * halfLen;
-      w.y1 = session.cy - Math.sin(session.origRotation) * halfLen;
-      w.x2 = session.cx + Math.cos(session.origRotation) * halfLen;
-      w.y2 = session.cy + Math.sin(session.origRotation) * halfLen;
     }
   } else if (session.targetKind === 'paint' && session.snapshotPaint) {
     const obj = paintObjects.find((o) => o.id === session.targetId);
@@ -346,6 +380,55 @@ export function updateGizmoDrag(
     } else if (obj.type === 'text') {
       const s = snap as Extract<PaintObject, { type: 'text' }>;
       obj.fontSize = Math.max(8, Math.round(s.fontSize * uniformScale));
+    }
+  } else if (
+    session.targetKind === 'automation' &&
+    session.snapshotAutomationShape
+  ) {
+    const auto = automations.find((a) => a.id === session.targetId);
+    if (!auto) return;
+    const sh = auto.shape;
+    const snap = session.snapshotAutomationShape;
+    const ftPerSq = rulesConfig.feetPerSquare || 5;
+
+    if (snap.kind === 'point') {
+      const nextW = Math.max(16, session.origHw * 2 * scaleX);
+      const nextH = Math.max(16, session.origHh * 2 * scaleY);
+      auto.shape = {
+        kind: 'rect',
+        x: session.cx - nextW / 2,
+        y: session.cy - nextH / 2,
+        w: nextW,
+        h: nextH,
+        ...(snap.rotation ? { rotation: snap.rotation } : {}),
+      };
+    } else if (sh.kind === 'rect' && snap.kind === 'rect') {
+      const nextW = Math.max(16, Math.abs(snap.w) * scaleX);
+      const nextH = Math.max(16, Math.abs(snap.h) * scaleY);
+      sh.x = session.cx - nextW / 2;
+      sh.y = session.cy - nextH / 2;
+      sh.w = nextW;
+      sh.h = nextH;
+    } else if (
+      (sh.kind === 'circle' || sh.kind === 'cone' || sh.kind === 'attached') &&
+      (snap.kind === 'circle' ||
+        snap.kind === 'cone' ||
+        snap.kind === 'attached')
+    ) {
+      const nextPx = Math.max(grid.size * 0.5, session.origHw * uniformScale);
+      sh.radiusFt = Math.max(
+        5,
+        Math.round(((nextPx / grid.size) * ftPerSq) / 5) * 5
+      );
+    } else if (sh.kind === 'line' && snap.kind === 'line') {
+      const rot = getAutomationRotationRad(snap);
+      const nextHalfLen = Math.max(12, session.origHw * scaleX);
+      const dx = Math.cos(rot) * nextHalfLen;
+      const dy = Math.sin(rot) * nextHalfLen;
+      sh.x1 = session.cx - dx;
+      sh.y1 = session.cy - dy;
+      sh.x2 = session.cx + dx;
+      sh.y2 = session.cy + dy;
     }
   }
 }

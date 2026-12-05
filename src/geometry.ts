@@ -6,6 +6,7 @@ import {
   tokens,
   walls,
 } from './state';
+import { distToWall } from './wallTools';
 import type {
   Bounds,
   LightSource,
@@ -78,14 +79,16 @@ export function projectPointOnSegment(
 export function findWallAt(
   wx: number,
   wy: number,
-  filterType: WallType | null = null
+  filterType: WallType | null = null,
+  isVisibleFilter?: (w: WallSegment) => boolean
 ): WallSegment | null {
   const hitRadius = 14 / camera.zoom;
   let best: WallSegment | null = null;
   let bestDist = hitRadius;
   for (const w of walls) {
     if (filterType && w.type !== filterType) continue;
-    const d = distToSegment(wx, wy, w.x1, w.y1, w.x2, w.y2);
+    if (isVisibleFilter && !isVisibleFilter(w)) continue;
+    const d = distToWall(wx, wy, w);
     if (d <= bestDist) {
       bestDist = d;
       best = w;
@@ -173,17 +176,62 @@ export function computeVisibilityPolygon(
   return hits;
 }
 
-export function findTokenAt(x: number, y: number): Token | null {
+export function pointInPolygon(
+  px: number,
+  py: number,
+  poly: Point[]
+): boolean {
+  const n = poly.length;
+  if (n < 3) return false;
+  let inside = false;
+  for (let i = 0, j = n - 1; i < n; j = i++) {
+    const xi = poly[i].x;
+    const yi = poly[i].y;
+    const xj = poly[j].x;
+    const yj = poly[j].y;
+    const intersect =
+      yi > py !== yj > py &&
+      px < ((xj - xi) * (py - yi)) / (yj - yi) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+export function findTokenAt(
+  x: number,
+  y: number,
+  isVisibleFilter?: (t: Token) => boolean,
+  minHitRadius = 0
+): Token | null {
   const defaultR = getTokenRadius();
-  // Search top-to-bottom (end of array is drawn last / on top)
+  // First pass: exact hit inside token circle, top-to-bottom
   for (let i = tokens.length - 1; i >= 0; i--) {
     const t = tokens[i];
+    if (isVisibleFilter && !isVisibleFilter(t)) continue;
     const r = t.size ?? defaultR;
     const dx = x - t.x;
     const dy = y - t.y;
     if (dx * dx + dy * dy <= r * r) {
       return t;
     }
+  }
+  // Second pass (touch slop): closest token within expanded hit radius
+  if (minHitRadius > 0) {
+    let best: Token | null = null;
+    let bestDistSq = Infinity;
+    for (let i = tokens.length - 1; i >= 0; i--) {
+      const t = tokens[i];
+      if (isVisibleFilter && !isVisibleFilter(t)) continue;
+      const r = Math.max(t.size ?? defaultR, minHitRadius);
+      const dx = x - t.x;
+      const dy = y - t.y;
+      const dSq = dx * dx + dy * dy;
+      if (dSq <= r * r && dSq < bestDistSq) {
+        best = t;
+        bestDistSq = dSq;
+      }
+    }
+    return best;
   }
   return null;
 }
@@ -196,11 +244,16 @@ export function resolveLightPosition(light: LightSource): Point {
   return { x: light.x, y: light.y };
 }
 
-export function findLightAt(x: number, y: number): LightSource | null {
+export function findLightAt(
+  x: number,
+  y: number,
+  isVisibleFilter?: (l: LightSource) => boolean
+): LightSource | null {
   const hitR = Math.max(14, gridSizeFallback() * 0.25);
   for (let i = lights.length - 1; i >= 0; i--) {
     const l = lights[i];
     if (l.attachedTokenId !== null) continue;
+    if (isVisibleFilter && !isVisibleFilter(l)) continue;
     const dx = x - l.x;
     const dy = y - l.y;
     if (dx * dx + dy * dy <= hitR * hitR) {
