@@ -1,6 +1,7 @@
 import {
   feetToWorldPx,
   getAutomationRotationRad,
+  isAutomationOverlayTemporarilyHidden,
   resolveAutomationOrigin,
   setAutomationRotationRad,
 } from './automations/automationEngine';
@@ -12,12 +13,13 @@ import {
   getTokenRadius,
   grid,
   isEffectiveGmMapView,
+  mapObjects,
   paintObjects,
   rulesConfig,
   runtime,
   tokens,
 } from './state';
-import type { AutomationShape, PaintObject, Token } from './types';
+import type { AutomationShape, MapObject, PaintObject, Token } from './types';
 
 export type GizmoHandleType = 'rotate' | 'nw' | 'ne' | 'sw' | 'se';
 
@@ -56,7 +58,22 @@ export function getSelectedGizmoBox(): GizmoBox | null {
     };
   }
 
+  if (runtime.selectedMapObjectId !== null && isEffectiveGmMapView()) {
+    const obj = mapObjects.find((o) => o.id === runtime.selectedMapObjectId);
+    if (!obj || obj.locked) return null;
+    return {
+      cx: obj.x,
+      cy: obj.y,
+      hw: Math.max(12, obj.w / 2),
+      hh: Math.max(12, obj.h / 2),
+      rotation: obj.rotation ?? 0,
+    };
+  }
+
   if (runtime.selectedAutomationId !== null && isEffectiveGmMapView()) {
+    if (isAutomationOverlayTemporarilyHidden(runtime.selectedAutomationId)) {
+      return null;
+    }
     const auto = automations.find((a) => a.id === runtime.selectedAutomationId);
     if (!auto) return null;
     const sh = auto.shape;
@@ -228,7 +245,7 @@ export function hitTestGizmoHandle(
 export interface GizmoDragSession {
   pointerId: number;
   handle: GizmoHandleType;
-  targetKind: 'token' | 'paint' | 'automation';
+  targetKind: 'token' | 'paint' | 'automation' | 'map-object';
   targetId: number;
   cx: number;
   cy: number;
@@ -239,6 +256,7 @@ export interface GizmoDragSession {
   snapshotPaint?: PaintObject;
   snapshotToken?: Token;
   snapshotAutomationShape?: AutomationShape;
+  snapshotMapObject?: MapObject;
 }
 
 export function startGizmoDrag(
@@ -290,7 +308,28 @@ export function startGizmoDrag(
     };
   }
 
+  if (runtime.selectedMapObjectId !== null && isEffectiveGmMapView()) {
+    const obj = mapObjects.find((o) => o.id === runtime.selectedMapObjectId);
+    if (!obj || obj.locked) return null;
+    return {
+      pointerId,
+      handle,
+      targetKind: 'map-object',
+      targetId: obj.id,
+      cx: box.cx,
+      cy: box.cy,
+      origHw: box.hw,
+      origHh: box.hh,
+      origRotation: box.rotation,
+      startAngle,
+      snapshotMapObject: { ...obj },
+    };
+  }
+
   if (runtime.selectedAutomationId !== null && isEffectiveGmMapView()) {
+    if (isAutomationOverlayTemporarilyHidden(runtime.selectedAutomationId)) {
+      return null;
+    }
     const auto = automations.find((a) => a.id === runtime.selectedAutomationId);
     if (!auto) return null;
     return {
@@ -331,6 +370,9 @@ export function updateGizmoDrag(
     } else if (session.targetKind === 'automation') {
       const auto = automations.find((a) => a.id === session.targetId);
       if (auto) setAutomationRotationRad(auto.shape, nextRot);
+    } else if (session.targetKind === 'map-object') {
+      const obj = mapObjects.find((o) => o.id === session.targetId);
+      if (obj && !obj.locked) obj.rotation = nextRot;
     }
     return;
   }
@@ -351,6 +393,12 @@ export function updateGizmoDrag(
     const t = tokens.find((tok) => tok.id === session.targetId);
     if (t) {
       t.size = Math.max(10, Math.min(256, session.origHw * uniformScale));
+    }
+  } else if (session.targetKind === 'map-object' && session.snapshotMapObject) {
+    const obj = mapObjects.find((o) => o.id === session.targetId);
+    if (obj && !obj.locked) {
+      obj.w = Math.max(16, Math.min(4096, Math.round(session.snapshotMapObject.w * scaleX)));
+      obj.h = Math.max(16, Math.min(4096, Math.round(session.snapshotMapObject.h * scaleY)));
     }
   } else if (session.targetKind === 'paint' && session.snapshotPaint) {
     const obj = paintObjects.find((o) => o.id === session.targetId);

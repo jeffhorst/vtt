@@ -1,18 +1,28 @@
-import { handleIncomingAutomationEvent } from './automations/automationEngine';
+import {
+  evaluateTokenMoveAutomations,
+  handleIncomingAutomationEvent,
+  preloadAutomationVfxMedia,
+} from './automations/automationEngine';
+import { pruneUnusedMapObjectMedia } from './mapObjects';
 import { applySceneData, reloadSceneLayerBlob } from './persistence';
 import { draw, invalidateLosCache } from './renderer';
 import { normalizeLoadedWallGroups } from './wallTools';
 import {
   activeDrags,
+  activePings,
   automations,
+  camera,
+  combatState,
   fog,
   grid,
   lighting,
   lights,
   los,
+  mapObjects,
   paintObjects,
   rulesConfig,
   runtime,
+  spellTemplates,
   tokens,
   walls,
 } from './state';
@@ -21,9 +31,12 @@ import type {
   ChatMessage,
   DiagonalRuleMode,
   LightSource,
+  MapObject,
   PaintObject,
   SceneAutomation,
   SceneData,
+  SpellTemplate,
+  SyncedCombatState,
   Token,
   TokenVisionSetting,
   WallSegment,
@@ -33,6 +46,7 @@ export type SyncConnectionState = 'disconnected' | 'connecting' | 'connected';
 
 interface SyncCallbacks {
   onUiSync: () => void;
+  onCombatSynced?: () => void;
   onChatMessage?: (msg: ChatMessage) => void;
   onChatCleared?: () => void;
   onCodexUpdated?: () => void;
@@ -110,13 +124,8 @@ export function connectRealtimeSync(forceReconnect = false): void {
     reconnectAttempts = 0;
     callbacks.onStatusChange?.('connected');
 
-    // Request delta catch-up or full snapshot
+    // Request delta catch-up or full snapshot; outboundQueue flushes after catch-up/snapshot arrives
     sendHelloIfOpen(socket);
-
-    // Flush queued outbound mutations
-    while (outboundQueue.length > 0 && socket.readyState === WebSocket.OPEN) {
-      socket.send(outboundQueue.shift()!);
-    }
   });
 
   socket.addEventListener('message', (ev) => {
@@ -170,6 +179,9 @@ export function disconnectRealtimeSync(): void {
     ws.close();
     ws = null;
   }
+  outboundQueue.length = 0;
+  lastSeq = 0;
+  lastDragSendByToken.clear();
   callbacks.onStatusChange?.('disconnected');
 }
 
@@ -187,7 +199,7 @@ export function sendSyncAction(
   }
 }
 
-let lastDragSendTime = 0;
+const lastDragSendByToken = new Map<number, number>();
 export function sendTokenMoveDelta(
   id: number,
   x: number,
@@ -195,10 +207,15 @@ export function sendTokenMoveDelta(
   dragging: boolean
 ): void {
   const now = performance.now();
-  if (dragging && now - lastDragSendTime < 33) {
+  const prev = lastDragSendByToken.get(id) ?? 0;
+  if (dragging && now - prev < 33) {
     return;
   }
-  lastDragSendTime = now;
+  if (dragging) {
+    lastDragSendByToken.set(id, now);
+  } else {
+    lastDragSendByToken.delete(id);
+  }
   sendSyncAction(
     {
       action: 'token:move',
@@ -222,12 +239,21 @@ function applyDeltaOp(op: Record<string, unknown>, actorId?: number): void {
     }
     const token = tokens.find((t) => t.id === id);
     if (token) {
+      const prevX = token.x;
+      const prevY = token.y;
       token.x = Number(op.x);
       token.y = Number(op.y);
       const sizeChanged = typeof op.size === 'number' && op.size !== token.size;
       if (typeof op.size === 'number') token.size = op.size;
+      if (typeof op.rotation === 'number') token.rotation = op.rotation;
       token.version = Number(op.version ?? token.version ?? 1);
       invalidateLosCache();
+      if (
+        (runtime.currentUser?.role === 'gm' || runtime.currentUser?.isAdmin) &&
+        (prevX !== token.x || prevY !== token.y)
+      ) {
+        evaluateTokenMoveAutomations(token, prevX, prevY, token.x, token.y);
+      }
       if (sizeChanged) callbacks.onUiSync();
       draw();
     }
@@ -484,6 +510,27 @@ function applyDeltaOp(op: Record<string, unknown>, actorId?: number): void {
     if (Array.isArray(incoming)) {
       automations.length = 0;
       automations.push(...incoming);
+      preloadAutomationVfxMedia();
+      callbacks.onUiSync();
+      draw();
+    }
+    return;
+  }
+
+  if (type === 'objects:sync') {
+    const incoming = op.mapObjects as MapObject[];
+    if (Array.isArray(incoming)) {
+      mapObjects.length = 0;
+      mapObjects.push(...incoming);
+      pruneUnusedMapObjectMedia(
+        mapObjects.map((o) => o.assetUrl).filter(Boolean)
+      );
+      if (
+        runtime.selectedMapObjectId !== null &&
+        !mapObjects.some((o) => o.id === runtime.selectedMapObjectId)
+      ) {
+        runtime.selectedMapObjectId = null;
+      }
       callbacks.onUiSync();
       draw();
     }
@@ -508,13 +555,86 @@ function applyDeltaOp(op: Record<string, unknown>, actorId?: number): void {
     return;
   }
 
+  if (type === 'combat:sync') {
+    const incoming = op.combat as SyncedCombatState | undefined;
+    if (incoming && typeof incoming === 'object') {
+      combatState.started = Boolean(incoming.started);
+      combatState.round = typeof incoming.round === 'number' ? incoming.round : 0;
+      combatState.activeKey =
+        typeof incoming.activeKey === 'string' ? incoming.activeKey : null;
+      combatState.entries = Array.isArray(incoming.entries)
+        ? incoming.entries.map((e) => ({ ...e }))
+        : [];
+      callbacks.onCombatSynced?.();
+      callbacks.onUiSync();
+    }
+    return;
+  }
+
+  if (type === 'camera:focus') {
+    const x = Number(op.x);
+    const y = Number(op.y);
+    const zoom = typeof op.zoom === 'number' && Number.isFinite(op.zoom) ? op.zoom : null;
+    if (Number.isFinite(x) && Number.isFinite(y)) {
+      if (zoom !== null && zoom >= 0.15 && zoom <= 8) {
+        camera.zoom = zoom;
+      }
+      camera.x = window.innerWidth / 2 - x * camera.zoom;
+      camera.y = window.innerHeight / 2 - y * camera.zoom;
+      draw();
+    }
+    return;
+  }
+
+  if (type === 'templates:sync') {
+    const incoming = op.templates as SpellTemplate[];
+    if (Array.isArray(incoming)) {
+      spellTemplates.length = 0;
+      spellTemplates.push(...incoming);
+      if (
+        runtime.selectedTemplateId !== null &&
+        !spellTemplates.some((t) => t.id === runtime.selectedTemplateId)
+      ) {
+        runtime.selectedTemplateId = null;
+      }
+      callbacks.onUiSync();
+      draw();
+    }
+    return;
+  }
+
+  if (type === 'map:ping') {
+    const x = Number(op.x);
+    const y = Number(op.y);
+    if (Number.isFinite(x) && Number.isFinite(y)) {
+      activePings.push({
+        id: Date.now() + Math.floor(Math.random() * 1000),
+        x,
+        y,
+        color: typeof op.color === 'string' ? op.color : '#facc15',
+        label: typeof op.label === 'string' ? op.label : 'Ping',
+        createdAt: performance.now(),
+        durationMs: 1800,
+      });
+      draw();
+    }
+    return;
+  }
+
   if (type === 'lighting:update') {
     const l = op.lighting as
-      | { enabled?: boolean; ambient?: AmbientLightLevel }
+      | {
+          enabled?: boolean;
+          ambient?: AmbientLightLevel;
+          zones?: typeof lighting.zones;
+        }
       | undefined;
     if (l) {
       if (typeof l.enabled === 'boolean') lighting.enabled = l.enabled;
       if (l.ambient) lighting.ambient = l.ambient;
+      if (Array.isArray(l.zones)) {
+        lighting.zones = l.zones.map((z) => ({ ...z }));
+      }
       invalidateLosCache();
       callbacks.onUiSync();
       draw();
@@ -641,13 +761,24 @@ function applyDeltaOp(op: Record<string, unknown>, actorId?: number): void {
   }
 }
 
+function flushOutboundQueue(): void {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  while (outboundQueue.length > 0 && ws.readyState === WebSocket.OPEN) {
+    ws.send(outboundQueue.shift()!);
+  }
+}
+
+let lastErrorResyncMs = 0;
+
 function handleServerMessage(msg: Record<string, unknown>): void {
   const type = msg.type as string;
 
   if (type === 'sync:snapshot') {
     lastSeq = Number(msg.seq ?? lastSeq);
     const scene = msg.scene as SceneData;
-    void applySceneData(scene, callbacks.onUiSync, true);
+    void applySceneData(scene, callbacks.onUiSync, true).then(() => {
+      flushOutboundQueue();
+    });
     return;
   }
 
@@ -662,12 +793,23 @@ function handleServerMessage(msg: Record<string, unknown>): void {
       applyDeltaOp(d.op, d.actorId);
       lastSeq = Math.max(lastSeq, d.seq);
     }
+    flushOutboundQueue();
     return;
   }
 
   if (type === 'sync:delta') {
+    const msgSceneId = Number(msg.sceneId ?? 0);
+    if (msgSceneId > 0 && runtime.activeSceneId !== null && msgSceneId !== runtime.activeSceneId) {
+      return;
+    }
     const seq = Number(msg.seq ?? 0);
-    if (seq > 0) lastSeq = seq;
+    if (seq > 0) {
+      if (lastSeq > 0 && seq > lastSeq + 1 && ws && ws.readyState === WebSocket.OPEN) {
+        sendHelloIfOpen(ws);
+        return;
+      }
+      lastSeq = seq;
+    }
     const actorId =
       typeof msg.actorId === 'number' ? msg.actorId : undefined;
     const op = msg.op as Record<string, unknown>;
@@ -680,6 +822,25 @@ function handleServerMessage(msg: Record<string, unknown>): void {
     activeDrags.clear();
     const op = msg.op as Record<string, unknown>;
     if (op) applyDeltaOp(op);
+    return;
+  }
+
+  if (type === 'sync:error') {
+    const code = String(msg.code ?? '');
+    console.warn('Server rejected sync action:', code, msg.message);
+    // Avoid snapshot storms on RATE_LIMIT / FORBIDDEN / INVALID_INPUT (server already sends reconcile/snapshot when needed)
+    if (
+      (code === 'NOT_FOUND' || code === 'RESYNC_REQUIRED') &&
+      ws &&
+      ws.readyState === WebSocket.OPEN
+    ) {
+      const now = Date.now();
+      if (now - lastErrorResyncMs >= 1500) {
+        lastErrorResyncMs = now;
+        lastSeq = 0;
+        sendHelloIfOpen(ws);
+      }
+    }
     return;
   }
 

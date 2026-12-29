@@ -5,13 +5,36 @@ import path from 'node:path';
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const PIDS_FILE = path.join(DATA_DIR, 'vtt.pids.json');
 
+function isPidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function killTree(pid, label) {
   if (!pid || typeof pid !== 'number') return false;
   try {
     if (process.platform === 'win32') {
-      execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
-        stdio: 'ignore',
-      });
+      // Attempt graceful shutdown first so SQLite can flush and checkpoint WAL
+      try {
+        execFileSync('taskkill', ['/PID', String(pid), '/T'], {
+          stdio: 'ignore',
+        });
+      } catch {
+        // fall through to forced termination
+      }
+      const deadline = Date.now() + 2500;
+      while (Date.now() < deadline && isPidAlive(pid)) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+      }
+      if (isPidAlive(pid)) {
+        execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+          stdio: 'ignore',
+        });
+      }
     } else {
       process.kill(-pid, 'SIGTERM');
     }

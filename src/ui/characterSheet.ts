@@ -1,7 +1,9 @@
 import { api } from '../api';
 import {
+  buildCodexSearchQueries,
   calculateCharacterStats,
   formatSigned,
+  sortSpells,
   syncClassSkills,
 } from '../pf1e/calc';
 import { evaluateFlankingForAttack } from '../pf1e/flanking';
@@ -19,11 +21,16 @@ import type {
   Pf1eTypedMod,
 } from '../types';
 import { createFloatingWindow } from './floatingWindow';
+import { openCharacterWizard } from './characterWizard';
 
 export interface CharacterSheetCallbacks {
   onRoll: (label: string, expr: string) => Promise<void>;
   onPostText: (text: string) => Promise<void>;
   onInspectRule?: (ruleId: number) => void;
+  onSearchCodex?: (
+    query: string,
+    opts?: { categories?: string[]; fallbackQuery?: string }
+  ) => Promise<number | null>;
   onCharacterSaved?: (char: Pf1eCharacter) => void;
   onOpenChange?: () => void;
   getCharactersById?: () => Map<number, Pf1eCharacter>;
@@ -33,6 +40,7 @@ interface OpenSheetEntry {
   win: FloatingWindowInstance;
   char: Pf1eCharacter;
   tokenId?: number;
+  setChar: (next: Pf1eCharacter) => void;
   renderAll: () => void;
 }
 
@@ -56,22 +64,39 @@ export function closeCharacterSheet(id: number): boolean {
   const entry = openSheets.get(id);
   if (!entry) return false;
   const wasOpen = entry.win.state.open;
-  entry.win.setOpen(false);
+  entry.win.setOpen(false, true);
   entry.win.win.remove();
   openSheets.delete(id);
   return wasOpen;
 }
 
+export function closeAllCharacterSheets(): void {
+  for (const id of Array.from(openSheets.keys())) {
+    closeCharacterSheet(id);
+  }
+}
+
 export function saveAndRefreshOpenCharacter(char: Pf1eCharacter): void {
   const entry = openSheets.get(char.id);
   if (entry) {
-    entry.char = char;
+    entry.setChar(char);
     entry.renderAll();
   }
 }
 
 export function refreshAllOpenCharacterSheets(): void {
+  const active = document.activeElement;
   for (const entry of openSheets.values()) {
+    // Do not tear down the sheet DOM while the user is actively typing in an input inside it
+    if (
+      active &&
+      entry.win.win.contains(active) &&
+      (active.tagName === 'INPUT' ||
+        active.tagName === 'TEXTAREA' ||
+        active.tagName === 'SELECT')
+    ) {
+      continue;
+    }
     entry.renderAll();
   }
 }
@@ -159,6 +184,9 @@ export function createBlankCharacterPayload(
     acItems: [],
     feats: [],
     traits: [],
+    racialAbilities: [],
+    templateAbilities: [],
+    factionAbilities: [],
     specialAbilities: [],
     spells: [],
     gear: [],
@@ -170,7 +198,7 @@ function canEditCharacter(char: Pf1eCharacter): boolean {
   const u = runtime.currentUser;
   if (!u) return false;
   if (u.isAdmin || u.role === 'gm') return true;
-  if (char.category === 'pc' || char.ownerId === u.id) return true;
+  if (char.ownerId === u.id) return true;
   return tokens.some((t) => t.characterId === char.id && canControlToken(t));
 }
 
@@ -206,7 +234,7 @@ export function openCharacterSheet(
 ): void {
   const existing = openSheets.get(initialChar.id);
   if (existing) {
-    existing.char = initialChar;
+    existing.setChar(initialChar);
     if (tokenId !== undefined) existing.tokenId = tokenId;
     existing.win.setOpen(true);
     existing.renderAll();
@@ -233,6 +261,7 @@ export function openCharacterSheet(
     resizable: true,
     rotatable: true,
     collapsible: true,
+    dynamicExpand: true,
     closable: true,
     defaultCollapsed: false,
     storageKey: `sheet-${char.id}`,
@@ -242,13 +271,134 @@ export function openCharacterSheet(
       callbacks.onOpenChange?.();
     },
   });
+  win.win.classList.add('char-sheet-win');
   win.setOpen(true);
 
   win.win.addEventListener('pointerdown', () => {
     lastFocusedCharacterId = char.id;
   });
 
+  const headerEl = win.win.querySelector('.floating-win-header') as HTMLElement | null;
   const titleEl = win.win.querySelector('.floating-win-title') as HTMLElement;
+  const headerActions = win.win.querySelector('.floating-win-actions');
+
+  let headerHpInput: HTMLInputElement | null = null;
+  const headerHpBtns: HTMLButtonElement[] = [];
+  if (headerEl) {
+    const hpStepper = document.createElement('div');
+    hpStepper.className = 'char-sheet-hp-stepper';
+    hpStepper.addEventListener('pointerdown', (e) => e.stopPropagation());
+
+    const hpLbl = document.createElement('span');
+    hpLbl.className = 'char-sheet-hp-lbl';
+    hpLbl.textContent = 'HP';
+    hpStepper.appendChild(hpLbl);
+
+    const applyHpDelta = (delta: number) => {
+      if (!canEditCharacter(char)) return;
+      char.hp.current = (Number(char.hp.current) || 0) + delta;
+      schedulePersist();
+      renderAll();
+    };
+
+    const makeHpBtn = (label: string, delta: number) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'dice-circle-btn char-sheet-hp-btn';
+      btn.textContent = label;
+      btn.title = `${delta > 0 ? 'Heal' : 'Damage'} ${Math.abs(delta)} HP`;
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        applyHpDelta(delta);
+      });
+      headerHpBtns.push(btn);
+      return btn;
+    };
+
+    const hpIn = document.createElement('input');
+    hpIn.type = 'number';
+    hpIn.className = 'dice-num-input char-sheet-hp-input';
+    hpIn.setAttribute('aria-label', 'Current HP');
+    hpIn.addEventListener('change', () => {
+      if (!canEditCharacter(char)) return;
+      char.hp.current = Number(hpIn.value) || 0;
+      schedulePersist();
+      renderAll();
+    });
+    hpIn.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        hpIn.blur();
+      }
+    });
+    headerHpInput = hpIn;
+
+    hpStepper.append(
+      makeHpBtn('−5', -5),
+      makeHpBtn('−1', -1),
+      hpIn,
+      makeHpBtn('+1', 1),
+      makeHpBtn('+5', 5)
+    );
+
+    if (headerActions) {
+      headerEl.insertBefore(hpStepper, headerActions);
+    } else {
+      headerEl.appendChild(hpStepper);
+    }
+  }
+  if (headerActions) {
+    if (canEditCharacter(char)) {
+      const editWizBtn = document.createElement('button');
+      editWizBtn.type = 'button';
+      editWizBtn.className = 'floating-win-btn';
+      editWizBtn.textContent = 'Edit Wizard';
+      editWizBtn.title = 'Open Hero Lab-style Character Editor & Level-Up Wizard';
+      editWizBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openCharacterWizard({
+          mode: 'edit',
+          initialChar: char,
+          onSaved: (updated) => {
+            if (updated.id === char.id) {
+              char = structuredClone(updated);
+              titleEl.textContent = `⠿ ${char.name}`;
+              renderAll();
+            } else {
+              openCharacterSheet(updated, callbacks);
+            }
+            callbacks.onCharacterSaved?.(updated);
+          },
+        });
+      });
+      headerActions.insertBefore(editWizBtn, headerActions.firstChild);
+    }
+
+    const saveAsBtn = document.createElement('button');
+    saveAsBtn.type = 'button';
+    saveAsBtn.className = 'floating-win-btn';
+    saveAsBtn.textContent = 'Save As';
+    saveAsBtn.title = 'Save an independent copy of this character';
+    saveAsBtn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const nextName = window.prompt(
+        'Save independent copy as:',
+        `${char.name} (Copy)`
+      );
+      if (!nextName || !nextName.trim()) return;
+      try {
+        const { character: cloned } = await api.cloneCharacter(char.id, {
+          name: nextName.trim(),
+          category: char.category,
+          campaignId: runtime.currentUser?.campaignId ?? null,
+        });
+        callbacks.onCharacterSaved?.(cloned);
+        openCharacterSheet(cloned, callbacks);
+      } catch (err) {
+        console.warn('Save As failed:', err);
+      }
+    });
+    headerActions.insertBefore(saveAsBtn, headerActions.firstChild);
+  }
   let saveTimer: ReturnType<typeof setTimeout> | undefined;
 
   function ensureBio() {
@@ -279,6 +429,23 @@ export function openCharacterSheet(
     'racial',
   ];
 
+  function makeCardHeader(
+    titleText: string,
+    ...rightButtons: HTMLElement[]
+  ): { hdr: HTMLDivElement; actions: HTMLDivElement } {
+    const hdr = document.createElement('div');
+    hdr.className = 'pf-card-hdr';
+    const title = document.createElement('span');
+    title.textContent = titleText;
+    const actions = document.createElement('div');
+    actions.className = 'pf-card-hdr-actions';
+    if (rightButtons.length > 0) {
+      actions.append(...rightButtons);
+    }
+    hdr.append(title, actions);
+    return { hdr, actions };
+  }
+
   function attachRuleExpander(
     card: HTMLElement,
     sectionKey: string,
@@ -301,8 +468,7 @@ export function openCharacterSheet(
       headerTarget.appendChild(toggleBtn);
     } else {
       const bar = document.createElement('div');
-      bar.style.display = 'flex';
-      bar.style.justifyContent = 'flex-end';
+      bar.className = 'pf-card-footer-bar';
       bar.appendChild(toggleBtn);
       card.appendChild(bar);
     }
@@ -410,7 +576,7 @@ export function openCharacterSheet(
       const delBtn = document.createElement('button');
       delBtn.type = 'button';
       delBtn.className = 'btn-danger-x';
-      delBtn.textContent = 'X';
+      delBtn.textContent = '✕';
       delBtn.disabled = !canEditCharacter(char);
       delBtn.addEventListener('click', () => {
         char.typedMods = char.typedMods!.filter((x) => x.id !== m.id);
@@ -433,16 +599,25 @@ export function openCharacterSheet(
     card.appendChild(drawer);
   }
 
+  let editVersion = 0;
+
   function schedulePersist(immediate = false): void {
     if (!canEditCharacter(char)) return;
+    editVersion++;
+    const versionAtSchedule = editVersion;
     clearTimeout(saveTimer);
     const run = async () => {
       try {
         const { character: saved } = await api.updateCharacter(char.id, char);
-        char = saved;
+        if (versionAtSchedule === editVersion) {
+          char = saved;
+          const e = openSheets.get(char.id);
+          if (e) e.char = saved;
+        }
         callbacks.onCharacterSaved?.(saved);
       } catch (err) {
         console.warn('Could not save character:', err);
+        titleEl.textContent = `⠿ ${char.name} (Save failed)`;
       }
     };
     if (immediate) {
@@ -546,12 +721,12 @@ export function openCharacterSheet(
     return wrap;
   }
 
-  let skillFilter = '';
-
   function renderPage1(): void {
-    const pane = win.tabPanes['Page 1'];
-    pane.textContent = '';
+    const tabPane = win.tabPanes['Page 1'];
+    tabPane.textContent = '';
+    const pane = document.createElement('div');
     pane.className = 'pf-sheet';
+    tabPane.appendChild(pane);
     const calc = calculateCharacterStats(char);
     const bio = ensureBio();
 
@@ -741,6 +916,9 @@ export function openCharacterSheet(
 
     const abilCard = document.createElement('div');
     abilCard.className = 'pf-card pf-abil-card';
+    const { hdr: abilHdr, actions: abilHdrActions } =
+      makeCardHeader('Ability Scores');
+    abilCard.appendChild(abilHdr);
 
     const abilTable = document.createElement('div');
     abilTable.className = 'pf-abil-table';
@@ -776,44 +954,35 @@ export function openCharacterSheet(
           10) /
           2
       );
-      const baseModBtn = document.createElement('button');
-      baseModBtn.type = 'button';
-      baseModBtn.className = 'pf-roll-box';
-      baseModBtn.textContent = formatSigned(baseMod);
-      baseModBtn.addEventListener('click', () => {
-        void callbacks.onRoll(
-          `${char.name} · ${k.toUpperCase()}`,
-          `1d20 ${formatSigned(calc.abilities[k].mod)}`
-        );
-      });
+      const baseModBox = document.createElement('div');
+      baseModBox.className = 'pf-static-box';
+      baseModBox.textContent = formatSigned(baseMod);
 
       const tempIn = makeBoxNum(char.abilities.temp[k], (n) => {
         char.abilities.temp[k] = n;
       });
 
-      const totModBtn = document.createElement('button');
-      totModBtn.type = 'button';
-      totModBtn.className = 'pf-roll-box';
-      totModBtn.textContent = formatSigned(calc.abilities[k].mod);
-      totModBtn.title = `Total ${calc.abilities[k].total} — Roll ${k.toUpperCase()}`;
-      totModBtn.addEventListener('click', () => {
-        void callbacks.onRoll(
-          `${char.name} · ${k.toUpperCase()}`,
-          `1d20 ${formatSigned(calc.abilities[k].mod)}`
-        );
-      });
+      const totModBox = document.createElement('div');
+      totModBox.className = 'pf-static-box';
+      totModBox.textContent = formatSigned(calc.abilities[k].mod);
+      totModBox.title = `Total ${calc.abilities[k].total}`;
 
-      abilTable.append(pill, baseIn, baseModBtn, tempIn, totModBtn);
+      abilTable.append(pill, baseIn, baseModBox, tempIn, totModBox);
     }
     abilCard.appendChild(abilTable);
-    attachRuleExpander(abilCard, 'abilities', [
-      { value: 'str', label: 'STR' },
-      { value: 'dex', label: 'DEX' },
-      { value: 'con', label: 'CON' },
-      { value: 'int', label: 'INT' },
-      { value: 'wis', label: 'WIS' },
-      { value: 'cha', label: 'CHA' },
-    ]);
+    attachRuleExpander(
+      abilCard,
+      'abilities',
+      [
+        { value: 'str', label: 'STR' },
+        { value: 'dex', label: 'DEX' },
+        { value: 'con', label: 'CON' },
+        { value: 'int', label: 'INT' },
+        { value: 'wis', label: 'WIS' },
+        { value: 'cha', label: 'CHA' },
+      ],
+      abilHdrActions
+    );
 
     // HP / DR / Wounds / Nonlethal / Initiative
     const hpInitCol = document.createElement('div');
@@ -821,8 +990,10 @@ export function openCharacterSheet(
 
     const hpCard = document.createElement('div');
     hpCard.className = 'pf-card pf-hp-card';
+    const { hdr: hpHdr, actions: hpHdrActions } = makeCardHeader('Hit Points');
+    hpCard.appendChild(hpHdr);
     const hpTopRow = document.createElement('div');
-    hpTopRow.className = 'pf-formula-row';
+    hpTopRow.className = 'pf-hp-top-grid';
     hpTopRow.append(
       makePill('HP', 'Hit Points'),
       makeTerm(
@@ -832,28 +1003,10 @@ export function openCharacterSheet(
         })
       ),
       makeTerm(
-        'Temp',
-        makeBoxNum(char.hp.temp, (n) => {
-          char.hp.temp = n;
-        })
-      )
-    );
-    const hpMidRow = document.createElement('div');
-    hpMidRow.className = 'pf-formula-row';
-    hpMidRow.append(
-      makeLabeledField(
-        'Wounds / Current HP',
+        'Current',
         makeBoxNum(char.hp.current, (n) => {
           char.hp.current = n;
-        }),
-        1
-      ),
-      makeLabeledField(
-        'Nonlethal Damage',
-        makeBoxNum(char.hp.nonlethal, (n) => {
-          char.hp.nonlethal = n;
-        }),
-        1
+        })
       )
     );
 
@@ -865,7 +1018,7 @@ export function openCharacterSheet(
     const drWrap = document.createElement('div');
     drWrap.style.display = 'flex';
     drWrap.style.alignItems = 'center';
-    drWrap.style.gap = '4px';
+    drWrap.style.gap = '6px';
     const drNumIn = makeBoxNum(drAmount, (n) => {
       drAmount = Math.max(0, n);
       bio.dr = drAmount > 0 ? `${drAmount}/${drType || '-'}` : '';
@@ -876,6 +1029,7 @@ export function openCharacterSheet(
     drSlash.style.fontWeight = '700';
     const drTypeSel = document.createElement('select');
     drTypeSel.className = 'vtt-select';
+    drTypeSel.style.flex = '1';
     drTypeSel.style.height = '24px';
     drTypeSel.style.padding = '1px 4px';
     drTypeSel.style.fontSize = '11px';
@@ -915,52 +1069,19 @@ export function openCharacterSheet(
     const hpDrRow = document.createElement('div');
     hpDrRow.className = 'pf-formula-row';
     hpDrRow.appendChild(makeLabeledField('DR (Damage Reduction)', drWrap, 1));
-    hpCard.append(hpTopRow, hpMidRow, hpDrRow);
-    attachRuleExpander(hpCard, 'hp', [{ value: 'hp', label: 'HP' }]);
+    hpCard.append(hpTopRow, hpDrRow);
+    attachRuleExpander(
+      hpCard,
+      'hp',
+      [{ value: 'hp', label: 'HP' }],
+      hpHdrActions
+    );
 
     const initCard = document.createElement('div');
     initCard.className = 'pf-card';
-    const initRow = document.createElement('div');
-    initRow.className = 'pf-formula-row';
-    initRow.style.flexWrap = 'nowrap';
-    initRow.style.gap = '3px';
-    const rollInit = () => {
-      void callbacks.onRoll(
-        `${char.name} · Initiative`,
-        `1d20 ${formatSigned(calc.initiative)}`
-      );
-    };
-    const initBtn = document.createElement('button');
-    initBtn.type = 'button';
-    initBtn.className = 'pf-roll-box';
-    initBtn.textContent = formatSigned(calc.initiative);
-    initBtn.addEventListener('click', rollInit);
-    initRow.append(
-      makePill('INIT', 'Modifier', rollInit),
-      makeTerm('Total', initBtn),
-      document.createTextNode('='),
-      makeTerm('Dex', makeBoxNum(calc.abilities.dex.mod, () => {}, true)),
-      document.createTextNode('+'),
-      makeTerm(
-        'Misc',
-        makeBoxNum(char.initMisc, (n) => {
-          char.initMisc = n;
-        })
-      )
-    );
-    initCard.appendChild(initRow);
-    attachRuleExpander(initCard, 'init', [{ value: 'init', label: 'Initiative' }]);
-
-    hpInitCol.append(hpCard, initCard);
-    abilHpGrid.append(abilCard, hpInitCol);
-    leftCol.appendChild(abilHpGrid);
-
-    // --- AC / Touch / Flat-Footed (labels, values, values) ---
-    const acCard = document.createElement('div');
-    acCard.className = 'pf-card';
-    const acGrid = document.createElement('div');
-    acGrid.className = 'pf-ac-grid';
-
+    const { hdr: initHdr, actions: initHdrActions } =
+      makeCardHeader('Initiative');
+    initCard.appendChild(initHdr);
     const makeLbl = (text: string) => {
       const s = document.createElement('span');
       s.className = 'pf-term-lbl';
@@ -973,6 +1094,55 @@ export function openCharacterSheet(
       s.textContent = text;
       return s;
     };
+    const initGrid = document.createElement('div');
+    initGrid.className = 'pf-init-grid';
+    const rollInit = () => {
+      void callbacks.onRoll(
+        `${char.name} · Initiative`,
+        `1d20 ${formatSigned(calc.initiative)}`
+      );
+    };
+    const initBtn = document.createElement('button');
+    initBtn.type = 'button';
+    initBtn.className = 'pf-roll-box';
+    initBtn.textContent = formatSigned(calc.initiative);
+    initBtn.addEventListener('click', rollInit);
+    initGrid.append(
+      makeLbl(''),
+      makeLbl('Total'),
+      makeLbl(''),
+      makeLbl('Dex'),
+      makeLbl(''),
+      makeLbl('Misc'),
+      makePill('INIT', 'Modifier', rollInit),
+      initBtn,
+      makeOp('='),
+      makeBoxNum(calc.abilities.dex.mod, () => {}, true),
+      makeOp('+'),
+      makeBoxNum(char.initMisc, (n) => {
+        char.initMisc = n;
+      })
+    );
+    initCard.appendChild(initGrid);
+    attachRuleExpander(
+      initCard,
+      'init',
+      [{ value: 'init', label: 'Initiative' }],
+      initHdrActions
+    );
+
+    hpInitCol.append(hpCard, initCard);
+    abilHpGrid.append(abilCard, hpInitCol);
+    leftCol.appendChild(abilHpGrid);
+
+    // --- AC / Touch / Flat-Footed (labels, values, values) ---
+    const acCard = document.createElement('div');
+    acCard.className = 'pf-card';
+    const { hdr: acHdr, actions: acHdrActions } =
+      makeCardHeader('Armor Class');
+    acCard.appendChild(acHdr);
+    const acGrid = document.createElement('div');
+    acGrid.className = 'pf-ac-grid';
 
     // Row 1: Labels
     acGrid.append(
@@ -1021,90 +1191,133 @@ export function openCharacterSheet(
     );
 
     acCard.appendChild(acGrid);
-    attachRuleExpander(acCard, 'ac', [
-      { value: 'ac', label: 'AC (Misc)' },
-      { value: 'armor', label: 'Armor' },
-      { value: 'shield', label: 'Shield' },
-      { value: 'natural', label: 'Natural' },
-      { value: 'deflection', label: 'Deflection' },
-      { value: 'dodge', label: 'Dodge' },
-      { value: 'touch', label: 'Touch AC' },
-      { value: 'flatFooted', label: 'Flat-Footed AC' },
-    ]);
+    attachRuleExpander(
+      acCard,
+      'ac',
+      [
+        { value: 'ac', label: 'AC (Misc)' },
+        { value: 'armor', label: 'Armor' },
+        { value: 'shield', label: 'Shield' },
+        { value: 'natural', label: 'Natural' },
+        { value: 'deflection', label: 'Deflection' },
+        { value: 'dodge', label: 'Dodge' },
+        { value: 'touch', label: 'Touch AC' },
+        { value: 'flatFooted', label: 'Flat-Footed AC' },
+      ],
+      acHdrActions
+    );
     leftCol.appendChild(acCard);
 
-    // --- Saving Throws ---
+    // --- Saving Throws + Combat side-by-side ---
+    const savesCombatGrid = document.createElement('div');
+    savesCombatGrid.className = 'pf-saves-combat-grid';
+
     const savesCard = document.createElement('div');
     savesCard.className = 'pf-card';
-    const saveDefs: Array<['fort' | 'ref' | 'will', string, string, number, number, number]> = [
-      ['fort', 'FORTITUDE', '(Constitution)', calc.saves.fort, calc.saves.baseFort, calc.abilities.con.mod],
-      ['ref', 'REFLEX', '(Dexterity)', calc.saves.ref, calc.saves.baseRef, calc.abilities.dex.mod],
-      ['will', 'WILL', '(Wisdom)', calc.saves.will, calc.saves.baseWill, calc.abilities.wis.mod],
+    const { hdr: savesHdr, actions: savesHdrActions } =
+      makeCardHeader('Saves');
+    savesCard.appendChild(savesHdr);
+    const savesGrid = document.createElement('div');
+    savesGrid.className = 'pf-saves-grid';
+    savesGrid.append(
+      makeLbl('Save'),
+      makeLbl('Tot'),
+      makeLbl(''),
+      makeLbl('Base'),
+      makeLbl(''),
+      makeLbl('Abil'),
+      makeLbl(''),
+      makeLbl('Misc')
+    );
+    const saveDefs: Array<['fort' | 'ref' | 'will', string, string, string, number, number, number]> = [
+      ['fort', 'FORT', 'FORTITUDE', 'Con', calc.saves.fort, calc.saves.baseFort, calc.abilities.con.mod],
+      ['ref', 'REF', 'REFLEX', 'Dex', calc.saves.ref, calc.saves.baseRef, calc.abilities.dex.mod],
+      ['will', 'WILL', 'WILL', 'Wis', calc.saves.will, calc.saves.baseWill, calc.abilities.wis.mod],
     ];
-    for (const [sKey, sLabel, sSub, sTotal, sBase, sAbil] of saveDefs) {
-      const sRow = document.createElement('div');
-      sRow.className = 'pf-formula-row';
+    for (const [sKey, sShort, sLabel, sSub, sTotal, sBase, sAbil] of saveDefs) {
       const rollSave = () => {
         void callbacks.onRoll(
           `${char.name} · ${sLabel}`,
           `1d20 ${formatSigned(sTotal)}`
         );
       };
-      const rollBtn = document.createElement('button');
-      rollBtn.type = 'button';
-      rollBtn.className = 'pf-roll-box';
-      rollBtn.textContent = formatSigned(sTotal);
-      rollBtn.addEventListener('click', rollSave);
-      const pill = makePill(sLabel, sSub, rollSave);
-      pill.style.width = '92px';
-      sRow.append(
+      const totBox = document.createElement('div');
+      totBox.className = 'pf-static-box';
+      totBox.textContent = formatSigned(sTotal);
+      const pill = makePill(sShort, sSub, rollSave);
+      pill.title = `Roll ${sLabel} (1d20 ${formatSigned(sTotal)})`;
+      savesGrid.append(
         pill,
-        makeTerm('Total', rollBtn),
-        document.createTextNode('='),
-        makeTerm('Base', makeBoxNum(sBase, () => {}, true)),
-        document.createTextNode('+'),
-        makeTerm('Abil', makeBoxNum(sAbil, () => {}, true)),
-        document.createTextNode('+'),
-        makeTerm(
-          'Misc',
-          makeBoxNum(char.saveMisc[sKey], (n) => {
-            char.saveMisc[sKey] = n;
-          })
-        )
+        totBox,
+        makeOp('='),
+        makeBoxNum(sBase, () => {}, true),
+        makeOp('+'),
+        makeBoxNum(sAbil, () => {}, true),
+        makeOp('+'),
+        makeBoxNum(char.saveMisc[sKey], (n) => {
+          char.saveMisc[sKey] = n;
+        })
       );
-      savesCard.appendChild(sRow);
     }
-    attachRuleExpander(savesCard, 'saves', [
-      { value: 'fort', label: 'Fortitude' },
-      { value: 'ref', label: 'Reflex' },
-      { value: 'will', label: 'Will' },
-    ]);
-    leftCol.appendChild(savesCard);
+    savesCard.appendChild(savesGrid);
+    attachRuleExpander(
+      savesCard,
+      'saves',
+      [
+        { value: 'fort', label: 'Fortitude' },
+        { value: 'ref', label: 'Reflex' },
+        { value: 'will', label: 'Will' },
+      ],
+      savesHdrActions
+    );
 
     // --- BAB / Spell Resistance / CMB / CMD ---
     const combCard = document.createElement('div');
     combCard.className = 'pf-card';
+    const { hdr: combHdr, actions: combHdrActions } =
+      makeCardHeader('Combat');
+    combCard.appendChild(combHdr);
     const babRow = document.createElement('div');
-    babRow.className = 'pf-formula-row';
+    babRow.className = 'pf-bab-row';
     const babVal = makeLineText(
       calc.iterativeBab.map(formatSigned).join('/'),
       () => {}
     );
     babVal.readOnly = true;
-    babVal.style.width = '88px';
+    babVal.style.width = '58px';
     babVal.style.textAlign = 'center';
     const srIn = makeBoxNum(bio.sr ?? 0, (n) => {
       bio.sr = n;
     });
-    babRow.append(
-      makePill('BASE ATTACK BONUS'),
-      babVal,
-      makePill('SPELL RESISTANCE'),
-      srIn
+    srIn.style.width = '34px';
+    const babPill = makePill('BAB');
+    babPill.title = 'Base Attack Bonus';
+    const srPill = makePill('SR');
+    srPill.title = 'Spell Resistance';
+    const babGroup = document.createElement('div');
+    babGroup.className = 'pf-bab-group';
+    babGroup.append(babPill, babVal);
+    const srGroup = document.createElement('div');
+    srGroup.className = 'pf-bab-group';
+    srGroup.append(srPill, srIn);
+    babRow.append(babGroup, srGroup);
+
+    const combatGrid = document.createElement('div');
+    combatGrid.className = 'pf-combat-grid';
+    combatGrid.append(
+      makeLbl(''),
+      makeLbl('Tot'),
+      makeLbl(''),
+      makeLbl('BAB'),
+      makeLbl(''),
+      makeLbl('Str'),
+      makeLbl(''),
+      makeLbl('Dex'),
+      makeLbl(''),
+      makeLbl('Sz'),
+      makeLbl('')
     );
 
-    const cmbRow = document.createElement('div');
-    cmbRow.className = 'pf-formula-row';
     const rollCmb = () => {
       void callbacks.onRoll(
         `${char.name} · CMB`,
@@ -1116,47 +1329,52 @@ export function openCharacterSheet(
     cmbBtn.className = 'pf-roll-box';
     cmbBtn.textContent = formatSigned(calc.cmb);
     cmbBtn.addEventListener('click', rollCmb);
-    const cmbPill = makePill('CMB', undefined, rollCmb);
-    cmbPill.style.width = '54px';
-    cmbRow.append(
-      cmbPill,
-      makeTerm('Total', cmbBtn),
-      document.createTextNode('='),
-      makeTerm('B.A.B.', makeBoxNum(calc.bab, () => {}, true)),
-      document.createTextNode('+'),
-      makeTerm('Str', makeBoxNum(calc.abilities.str.mod, () => {}, true)),
-      document.createTextNode('+'),
-      makeTerm('Size', makeBoxNum(-calc.ac.size, () => {}, true))
+    combatGrid.append(
+      makePill('CMB', undefined, rollCmb),
+      cmbBtn,
+      makeOp('='),
+      makeBoxNum(calc.bab, () => {}, true),
+      makeOp('+'),
+      makeBoxNum(calc.abilities.str.mod, () => {}, true),
+      makeOp(''),
+      makeOp('—'),
+      makeOp('+'),
+      makeBoxNum(-calc.ac.size, () => {}, true),
+      makeOp('')
     );
 
-    const cmdRow = document.createElement('div');
-    cmdRow.className = 'pf-formula-row';
-    const cmdPill = makePill('CMD');
-    cmdPill.style.width = '54px';
-    cmdRow.append(
-      cmdPill,
-      makeTerm('Total', makeBoxNum(calc.cmd, () => {}, true)),
-      document.createTextNode('='),
-      makeTerm('B.A.B.', makeBoxNum(calc.bab, () => {}, true)),
-      document.createTextNode('+'),
-      makeTerm('Str', makeBoxNum(calc.abilities.str.mod, () => {}, true)),
-      document.createTextNode('+'),
-      makeTerm('Dex', makeBoxNum(calc.abilities.dex.mod, () => {}, true)),
-      document.createTextNode('+'),
-      makeTerm('Size', makeBoxNum(-calc.ac.size, () => {}, true)),
-      document.createTextNode('+ 10')
+    combatGrid.append(
+      makePill('CMD'),
+      makeBoxNum(calc.cmd, () => {}, true),
+      makeOp('='),
+      makeBoxNum(calc.bab, () => {}, true),
+      makeOp('+'),
+      makeBoxNum(calc.abilities.str.mod, () => {}, true),
+      makeOp('+'),
+      makeBoxNum(calc.abilities.dex.mod, () => {}, true),
+      makeOp('+'),
+      makeBoxNum(-calc.ac.size, () => {}, true),
+      makeOp('+10')
     );
 
-    combCard.append(babRow, cmbRow, cmdRow);
-    attachRuleExpander(combCard, 'combat', [
-      { value: 'cmb', label: 'CMB' },
-      { value: 'cmd', label: 'CMD' },
-      { value: 'attack', label: 'All Attacks' },
-      { value: 'damage', label: 'All Damage' },
-    ]);
-    leftCol.appendChild(combCard);
+    combCard.append(babRow, combatGrid);
+    attachRuleExpander(
+      combCard,
+      'combat',
+      [
+        { value: 'cmb', label: 'CMB' },
+        { value: 'cmd', label: 'CMD' },
+        { value: 'attack', label: 'All Attacks' },
+        { value: 'damage', label: 'All Damage' },
+      ],
+      combHdrActions
+    );
+    savesCombatGrid.append(savesCard, combCard);
+    leftCol.appendChild(savesCombatGrid);
 
     // --- Weapons (2-row Paizo weapon blocks) ---
+    const weapCard = document.createElement('div');
+    weapCard.className = 'pf-card';
     const weapHdr = document.createElement('div');
     weapHdr.className = 'pf-card-hdr';
     const weapTitle = document.createElement('span');
@@ -1186,7 +1404,7 @@ export function openCharacterSheet(
       renderAll();
     });
     weapHdr.append(weapTitle, addAtkBtn);
-    leftCol.appendChild(weapHdr);
+    weapCard.appendChild(weapHdr);
 
     const charMap = callbacks.getCharactersById?.() ?? new Map<number, Pf1eCharacter>();
     charMap.set(char.id, char);
@@ -1336,7 +1554,7 @@ export function openCharacterSheet(
       const delBtn = document.createElement('button');
       delBtn.type = 'button';
       delBtn.className = 'btn-danger-x';
-      delBtn.textContent = 'X';
+      delBtn.textContent = '✕';
       delBtn.disabled = !canEditCharacter(char);
       delBtn.addEventListener('click', () => {
         char.attacks = char.attacks.filter((a) => a.id !== atk.entry.id);
@@ -1388,7 +1606,6 @@ export function openCharacterSheet(
       if (wExpOpen) {
         const wDrawer = document.createElement('div');
         wDrawer.className = 'pf-drawer';
-        wDrawer.style.padding = '6px';
 
         const propRow = document.createElement('div');
         propRow.className = 'pf-formula-row';
@@ -1555,7 +1772,7 @@ export function openCharacterSheet(
           const mDel = document.createElement('button');
           mDel.type = 'button';
           mDel.className = 'btn-danger-x';
-          mDel.textContent = 'X';
+          mDel.textContent = '✕';
           mDel.disabled = !canEditCharacter(char);
           mDel.addEventListener('click', () => {
             atk.entry.mods = atk.entry.mods!.filter((x) => x.id !== wm.id);
@@ -1577,14 +1794,17 @@ export function openCharacterSheet(
         wCard.appendChild(wDrawer);
       }
 
-      leftCol.appendChild(wCard);
+      weapCard.appendChild(wCard);
     }
+    leftCol.appendChild(weapCard);
 
     // --- RIGHT COLUMN: Speed (Land/Fly/Swim/Climb/Burrow) ---
     const moveCard = document.createElement('div');
     moveCard.className = 'pf-card';
+    const { hdr: moveHdr, actions: moveHdrActions } = makeCardHeader('Speed');
+    moveCard.appendChild(moveHdr);
     const moveRow1 = document.createElement('div');
-    moveRow1.className = 'pf-formula-row';
+    moveRow1.className = 'pf-speed-top-grid';
     moveRow1.append(
       makePill('SPEED', 'Land'),
       makeTerm(
@@ -1605,7 +1825,7 @@ export function openCharacterSheet(
       )
     );
     const moveRow2 = document.createElement('div');
-    moveRow2.className = 'pf-formula-row';
+    moveRow2.className = 'pf-speed-sub-grid';
     moveRow2.append(
       makeTerm(
         'Fly',
@@ -1633,25 +1853,21 @@ export function openCharacterSheet(
       )
     );
     moveCard.append(moveRow1, moveRow2);
-    attachRuleExpander(moveCard, 'speed', []);
-    rightCol.appendChild(moveCard);
+    attachRuleExpander(moveCard, 'speed', [], moveHdrActions);
 
     // --- Skills Table ---
     const skillsCard = document.createElement('div');
     skillsCard.className = 'pf-card';
-    const skHdr = document.createElement('div');
-    skHdr.className = 'pf-card-hdr';
-    const skTitle = document.createElement('span');
-    skTitle.textContent = 'Skills (☑ Class Skill · * Trained Only)';
     const addSkBtn = document.createElement('button');
     addSkBtn.type = 'button';
-    addSkBtn.className = 'mini-btn';
-    addSkBtn.style.padding = '2px 8px';
+    addSkBtn.className = 'mini-btn mini-btn-xs';
     addSkBtn.textContent = '+ Skill';
     addSkBtn.disabled = !canEditCharacter(char);
     addSkBtn.addEventListener('click', () => {
+      const name = window.prompt('New skill name:', 'Custom Skill');
+      if (!name || !name.trim()) return;
       char.skills.push({
-        name: 'Custom Skill',
+        name: name.trim(),
         ability: 'int',
         ranks: 0,
         classSkill: false,
@@ -1660,14 +1876,10 @@ export function openCharacterSheet(
       schedulePersist();
       renderAll();
     });
-    skHdr.append(skTitle, addSkBtn);
-
-    const filterIn = document.createElement('input');
-    filterIn.type = 'text';
-    filterIn.className = 'vtt-input';
-    filterIn.style.padding = '3px 6px';
-    filterIn.placeholder = 'Filter skills...';
-    filterIn.value = skillFilter;
+    const { hdr: skHdr, actions: skHdrActions } = makeCardHeader(
+      'Skills (☑ Class Skill · * Trained Only)',
+      addSkBtn
+    );
 
     const skCols = document.createElement('div');
     skCols.className = 'pf-skill-row';
@@ -1678,11 +1890,9 @@ export function openCharacterSheet(
 
     function renderSkillsRows(): void {
       skList.textContent = '';
-      const q = skillFilter.trim().toLowerCase();
       const hidden = new Set(bio.hiddenSkills ?? []);
       calc.skills.forEach((sk, idx) => {
         if (hidden.has(sk.name)) return;
-        if (q && !sk.name.toLowerCase().includes(q)) return;
         const raw = char.skills[idx];
         const row = document.createElement('div');
         row.className = 'pf-skill-row';
@@ -1697,20 +1907,21 @@ export function openCharacterSheet(
           renderAll();
         });
 
-        const nIn = makeLineText(raw.name, (v) => {
-          raw.name = v;
-        });
-
-        const totBtn = document.createElement('button');
-        totBtn.type = 'button';
-        totBtn.className = 'pf-roll-box';
-        totBtn.textContent = formatSigned(sk.total);
-        totBtn.addEventListener('click', () => {
+        const nameBtn = document.createElement('button');
+        nameBtn.type = 'button';
+        nameBtn.className = 'pf-skill-name-btn';
+        nameBtn.textContent = raw.name;
+        nameBtn.title = `Roll ${sk.name} (1d20 ${formatSigned(sk.total)})`;
+        nameBtn.addEventListener('click', () => {
           void callbacks.onRoll(
             `${char.name} · ${sk.name}`,
             `1d20 ${formatSigned(sk.total)}`
           );
         });
+
+        const totBox = document.createElement('div');
+        totBox.className = 'pf-static-box';
+        totBox.textContent = formatSigned(sk.total);
 
         const abilTag = document.createElement('span');
         abilTag.className = 'pf-col-hdr';
@@ -1723,18 +1934,13 @@ export function openCharacterSheet(
           raw.miscMod = n;
         });
 
-        row.append(csChk, nIn, totBtn, abilTag, rIn, mIn);
+        row.append(csChk, nameBtn, totBox, abilTag, rIn, mIn);
         skList.appendChild(row);
       });
     }
 
-    filterIn.addEventListener('input', () => {
-      skillFilter = filterIn.value;
-      renderSkillsRows();
-    });
-
     renderSkillsRows();
-    skillsCard.append(skHdr, filterIn, skCols, skList);
+    skillsCard.append(skHdr, skCols, skList);
     attachRuleExpander(
       skillsCard,
       'skills',
@@ -1745,21 +1951,9 @@ export function openCharacterSheet(
           label: s.name,
         })),
       ],
-      skHdr
+      skHdrActions
     );
-    rightCol.appendChild(skillsCard);
-
-    // Conditional Modifiers & Languages
-    const condCard = document.createElement('div');
-    condCard.className = 'pf-card';
-    const condHdr = document.createElement('div');
-    condHdr.className = 'pf-card-hdr';
-    condHdr.textContent = 'Conditional Modifiers';
-    const condIn = makeLineText(bio.conditionalModifiers ?? '', (v) => {
-      bio.conditionalModifiers = v;
-    });
-    condCard.append(condHdr, condIn);
-
+    // Languages
     const langCard = document.createElement('div');
     langCard.className = 'pf-card';
     const langHdr = document.createElement('div');
@@ -1770,18 +1964,71 @@ export function openCharacterSheet(
     });
     langCard.append(langHdr, langIn);
 
-    rightCol.append(condCard, langCard);
+    rightCol.append(skillsCard, moveCard, langCard);
 
     twoCol.append(leftCol, rightCol);
     pane.appendChild(twoCol);
   }
 
   function renderPage2(): void {
-    const pane = win.tabPanes['Page 2'];
-    pane.textContent = '';
+    const tabPane = win.tabPanes['Page 2'];
+    tabPane.textContent = '';
+    const pane = document.createElement('div');
     pane.className = 'pf-sheet';
+    tabPane.appendChild(pane);
     const calc = calculateCharacterStats(char);
     const bio = ensureBio();
+
+    if (!Array.isArray(char.traits)) char.traits = [];
+    if (!Array.isArray(char.racialAbilities)) char.racialAbilities = [];
+    if (!Array.isArray(char.templateAbilities)) char.templateAbilities = [];
+    if (!Array.isArray(char.factionAbilities)) char.factionAbilities = [];
+
+    function makeCodexLaunchBtn(
+      item: { name: string; ruleId?: number | null },
+      opts?: { categories?: string[]; fallbackQuery?: string }
+    ): HTMLButtonElement {
+      const refBtn = document.createElement('button');
+      refBtn.type = 'button';
+      refBtn.className = 'mini-btn mini-btn-xs';
+      refBtn.style.padding = '2px 6px';
+      refBtn.textContent = 'Codex';
+      refBtn.title = `Open "${item.name}" in Codex`;
+      refBtn.addEventListener('click', async () => {
+        if (item.ruleId) {
+          callbacks.onInspectRule?.(item.ruleId);
+          return;
+        }
+        if (callbacks.onSearchCodex) {
+          const matchedId = await callbacks.onSearchCodex(item.name, opts);
+          if (matchedId && canEditCharacter(char)) {
+            item.ruleId = matchedId;
+            schedulePersist();
+          }
+          return;
+        }
+        const queries = buildCodexSearchQueries(item.name, opts?.fallbackQuery);
+        for (const q of queries) {
+          try {
+            const { rules } = await api.searchPf1eRules({ q, limit: 8 });
+            if (rules.length > 0) {
+              const best =
+                rules.find((r) => r.title.toLowerCase() === q.toLowerCase()) ??
+                rules[0];
+              if (canEditCharacter(char)) {
+                item.ruleId = best.id;
+                schedulePersist();
+              }
+              callbacks.onInspectRule?.(best.id);
+              return;
+            }
+          } catch {
+            // continue to next candidate
+          }
+        }
+      });
+      return refBtn;
+    }
 
     const grid = document.createElement('div');
     grid.className = 'pf-page2-grid';
@@ -1820,9 +2067,10 @@ export function openCharacterSheet(
 
     const acColHdr = document.createElement('div');
     acColHdr.className = 'pf-table-row';
-    acColHdr.style.gridTemplateColumns = '18px 1.2fr 48px 70px 44px 44px 44px 1fr 26px';
+    acColHdr.style.gridTemplateColumns =
+      '18px 1.2fr 44px 66px 40px 40px 40px 1fr auto auto 24px';
     acColHdr.innerHTML =
-      '<span class="pf-col-hdr">Eq</span><span class="pf-col-hdr" style="text-align:left;">Item</span><span class="pf-col-hdr">Bonus</span><span class="pf-col-hdr">Type</span><span class="pf-col-hdr">ACP</span><span class="pf-col-hdr">SF%</span><span class="pf-col-hdr">Wt</span><span class="pf-col-hdr">Props</span><span></span>';
+      '<span class="pf-col-hdr">Eq</span><span class="pf-col-hdr" style="text-align:left;">Item</span><span class="pf-col-hdr">Bonus</span><span class="pf-col-hdr">Type</span><span class="pf-col-hdr">ACP</span><span class="pf-col-hdr">SF%</span><span class="pf-col-hdr">Wt</span><span class="pf-col-hdr">Props</span><span></span><span></span><span></span>';
     acCard.appendChild(acColHdr);
 
     let totalAcWt = 0;
@@ -1832,9 +2080,12 @@ export function openCharacterSheet(
         totalAcWt += ac.weight ?? 0;
         totalSf += ac.arcaneSpellFailure ?? 0;
       }
+      const acKey = `ac:${ac.id}`;
+      const acOpen = expandedSections.has(acKey);
       const row = document.createElement('div');
       row.className = 'pf-table-row';
-      row.style.gridTemplateColumns = '18px 1.2fr 48px 70px 44px 44px 44px 1fr 26px';
+      row.style.gridTemplateColumns =
+        '18px 1.2fr 44px 66px 40px 40px 40px 1fr auto auto 24px';
       const eq = document.createElement('input');
       eq.type = 'checkbox';
       eq.checked = ac.equipped;
@@ -1846,6 +2097,7 @@ export function openCharacterSheet(
       });
       const nIn = makeLineText(ac.name, (v) => {
         ac.name = v;
+        ac.ruleId = null;
       });
       const bIn = makeBoxNum(ac.acBonus, (n) => {
         ac.acBonus = n;
@@ -1873,18 +2125,53 @@ export function openCharacterSheet(
       const propIn = makeLineText(ac.properties ?? '', (v) => {
         ac.properties = v;
       });
+      const acExpBtn = document.createElement('button');
+      acExpBtn.type = 'button';
+      acExpBtn.className = 'mini-btn mini-btn-xs';
+      acExpBtn.textContent = acOpen ? '▴' : '⚙';
+      acExpBtn.title = 'Expand rule notes / summary';
+      acExpBtn.addEventListener('click', () => {
+        if (expandedSections.has(acKey)) expandedSections.delete(acKey);
+        else expandedSections.add(acKey);
+        renderAll();
+      });
+      const acCodexBtn = makeCodexLaunchBtn(ac, {
+        categories: ['equipment', 'magic-items'],
+      });
       const delBtn = document.createElement('button');
       delBtn.type = 'button';
       delBtn.className = 'btn-danger-x';
-      delBtn.textContent = 'X';
+      delBtn.textContent = '✕';
       delBtn.disabled = !canEditCharacter(char);
       delBtn.addEventListener('click', () => {
         char.acItems = char.acItems.filter((x) => x.id !== ac.id);
         schedulePersist();
         renderAll();
       });
-      row.append(eq, nIn, bIn, typeSel, acpIn, sfIn, wtIn, propIn, delBtn);
+      row.append(
+        eq,
+        nIn,
+        bIn,
+        typeSel,
+        acpIn,
+        sfIn,
+        wtIn,
+        propIn,
+        acExpBtn,
+        acCodexBtn,
+        delBtn
+      );
       acCard.appendChild(row);
+      if (acOpen) {
+        const acNote = makeLineText(
+          ac.summary ?? '',
+          (v) => {
+            ac.summary = v;
+          },
+          'Rule summary / notes...'
+        );
+        acCard.appendChild(acNote);
+      }
     }
     const acTot = document.createElement('div');
     acTot.className = 'vtt-status-text';
@@ -1925,11 +2212,14 @@ export function openCharacterSheet(
     let gearWt = 0;
     for (const g of char.gear) {
       gearWt += (g.weight ?? 0) * (g.quantity ?? 1);
+      const gKey = `gear:${g.id}`;
+      const gOpen = expandedSections.has(gKey);
       const row = document.createElement('div');
       row.className = 'pf-table-row';
-      row.style.gridTemplateColumns = '1fr 44px 44px 26px';
+      row.style.gridTemplateColumns = '1fr 40px 40px auto auto 24px';
       const nIn = makeLineText(g.name, (v) => {
         g.name = v;
+        g.ruleId = null;
       });
       const qtyIn = makeBoxNum(g.quantity ?? 1, (n) => {
         g.quantity = Math.max(0, n);
@@ -1939,21 +2229,44 @@ export function openCharacterSheet(
         g.weight = Math.max(0, n);
       });
       wtIn.title = 'Wt (lbs)';
+      const gExpBtn = document.createElement('button');
+      gExpBtn.type = 'button';
+      gExpBtn.className = 'mini-btn mini-btn-xs';
+      gExpBtn.textContent = gOpen ? '▴' : '⚙';
+      gExpBtn.title = 'Expand rule notes / summary';
+      gExpBtn.addEventListener('click', () => {
+        if (expandedSections.has(gKey)) expandedSections.delete(gKey);
+        else expandedSections.add(gKey);
+        renderAll();
+      });
+      const gCodexBtn = makeCodexLaunchBtn(g, {
+        categories: ['equipment', 'magic-items', 'magic'],
+      });
       const delBtn = document.createElement('button');
       delBtn.type = 'button';
       delBtn.className = 'btn-danger-x';
-      delBtn.textContent = 'X';
+      delBtn.textContent = '✕';
       delBtn.disabled = !canEditCharacter(char);
       delBtn.addEventListener('click', () => {
         char.gear = char.gear.filter((x) => x.id !== g.id);
         schedulePersist();
         renderAll();
       });
-      row.append(nIn, qtyIn, wtIn, delBtn);
+      row.append(nIn, qtyIn, wtIn, gExpBtn, gCodexBtn, delBtn);
       gearCard.appendChild(row);
+      if (gOpen) {
+        const gNote = makeLineText(
+          g.summary ?? '',
+          (v) => {
+            g.summary = v;
+          },
+          'Item rules / charges / notes...'
+        );
+        gearCard.appendChild(gNote);
+      }
     }
 
-    const totalWeight = gearWt + totalAcWt;
+    const totalWeight = Math.round((gearWt + totalAcWt) * 100) / 100;
     const heavy = calcHeavyLoad(calc.abilities.str.total);
     const light = Math.floor(heavy / 3);
     const med = Math.floor((heavy * 2) / 3);
@@ -1970,7 +2283,7 @@ export function openCharacterSheet(
     mHdr.className = 'pf-card-hdr';
     mHdr.textContent = 'Money';
     const mRow = document.createElement('div');
-    mRow.className = 'pf-formula-row';
+    mRow.className = 'pf-money-grid';
     mRow.append(
       makeTerm(
         'CP',
@@ -2001,20 +2314,57 @@ export function openCharacterSheet(
     col1.append(gearCard, moneyCard);
     grid.appendChild(col1);
 
-    // 3. BOTTOM CENTER: FEATS, SPECIAL ABILITIES, XP
+    // 3. BOTTOM CENTER: FEATS, RACIAL, TEMPLATE, FACTION, TRAITS, SPECIAL ABILITIES, XP
     const col2 = document.createElement('div');
     col2.className = 'pf-col';
 
-    for (const [label, key, kind] of [
-      ['Feats', 'feats', 'feat'],
-      ['Special Abilities', 'specialAbilities', 'special'],
-    ] as const) {
+    const featureSections: Array<{
+      label: string;
+      key:
+        | 'feats'
+        | 'racialAbilities'
+        | 'templateAbilities'
+        | 'factionAbilities'
+        | 'traits'
+        | 'specialAbilities';
+      kind: 'feat' | 'racial' | 'template' | 'faction' | 'trait' | 'special';
+      categories: string[];
+      fallbackQuery?: string;
+    }> = [
+      { label: 'Feats', key: 'feats', kind: 'feat', categories: ['feats'] },
+      {
+        label: 'Racial Abilities',
+        key: 'racialAbilities',
+        kind: 'racial',
+        categories: ['races', 'traits', 'feats'],
+        fallbackQuery: char.race || undefined,
+      },
+      {
+        label: 'Template Abilities',
+        key: 'templateAbilities',
+        kind: 'template',
+        categories: ['bestiary', 'races', 'classes'],
+      },
+      {
+        label: 'Faction Abilities',
+        key: 'factionAbilities',
+        kind: 'faction',
+        categories: ['traits', 'gamemastering', 'classes'],
+      },
+      { label: 'Traits', key: 'traits', kind: 'trait', categories: ['traits'] },
+      {
+        label: 'Special Abilities',
+        key: 'specialAbilities',
+        kind: 'special',
+        categories: ['classes', 'magic', 'magic-items', 'races', 'feats'],
+      },
+    ];
+
+    for (const sec of featureSections) {
+      const list = (char[sec.key] ?? []) as typeof char.feats;
+      char[sec.key] = list;
       const card = document.createElement('div');
       card.className = 'pf-card';
-      const hdr = document.createElement('div');
-      hdr.className = 'pf-card-hdr';
-      const title = document.createElement('span');
-      title.textContent = label;
       const addBtn = document.createElement('button');
       addBtn.type = 'button';
       addBtn.className = 'mini-btn';
@@ -2022,27 +2372,33 @@ export function openCharacterSheet(
       addBtn.textContent = '+ Add';
       addBtn.disabled = !canEditCharacter(char);
       addBtn.addEventListener('click', () => {
-        char[key].push({
-          id: `${kind}-${Date.now()}`,
-          name: `New ${kind}`,
-          kind,
+        list.push({
+          id: `${sec.kind}-${Date.now()}`,
+          name: `New ${sec.kind}`,
+          kind: sec.kind,
         });
         schedulePersist();
         renderAll();
       });
-      hdr.append(title, addBtn);
+      const { hdr, actions: hdrActions } = makeCardHeader(sec.label, addBtn);
       card.appendChild(hdr);
 
-      for (const item of char[key]) {
-        const fKey = `feat:${item.id}`;
+      if (list.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'vtt-status-text';
+        empty.textContent = 'None';
+        card.appendChild(empty);
+      }
+
+      for (const item of list) {
+        const fKey = `${sec.kind}:${item.id}`;
         const fOpen = expandedSections.has(fKey);
         const row = document.createElement('div');
         row.className = 'pf-table-row';
-        row.style.gridTemplateColumns = item.ruleId
-          ? '1fr auto auto 26px'
-          : '1fr auto 26px';
+        row.style.gridTemplateColumns = '1fr auto auto 24px';
         const nIn = makeLineText(item.name, (v) => {
           item.name = v;
+          item.ruleId = null;
         });
         row.appendChild(nIn);
         const fExpBtn = document.createElement('button');
@@ -2056,24 +2412,19 @@ export function openCharacterSheet(
           renderAll();
         });
         row.appendChild(fExpBtn);
-        if (item.ruleId) {
-          const refBtn = document.createElement('button');
-          refBtn.type = 'button';
-          refBtn.className = 'mini-btn';
-          refBtn.style.padding = '2px 6px';
-          refBtn.textContent = 'Codex';
-          refBtn.addEventListener('click', () => {
-            callbacks.onInspectRule?.(item.ruleId!);
-          });
-          row.appendChild(refBtn);
-        }
+        row.appendChild(
+          makeCodexLaunchBtn(item, {
+            categories: sec.categories,
+            fallbackQuery: sec.fallbackQuery,
+          })
+        );
         const delBtn = document.createElement('button');
         delBtn.type = 'button';
         delBtn.className = 'btn-danger-x';
-        delBtn.textContent = 'X';
+        delBtn.textContent = '✕';
         delBtn.disabled = !canEditCharacter(char);
         delBtn.addEventListener('click', () => {
-          char[key] = char[key].filter((x) => x.id !== item.id);
+          char[sec.key] = list.filter((x) => x.id !== item.id);
           schedulePersist();
           renderAll();
         });
@@ -2090,16 +2441,21 @@ export function openCharacterSheet(
           card.appendChild(fNote);
         }
       }
-      attachRuleExpander(card, `page2:${key}`, [
-        { value: 'attack', label: 'Attacks' },
-        { value: 'damage', label: 'Damage' },
-        { value: 'ac', label: 'AC' },
-        { value: 'fort', label: 'Fort' },
-        { value: 'ref', label: 'Ref' },
-        { value: 'will', label: 'Will' },
-        { value: 'init', label: 'Init' },
-        { value: 'skills', label: 'Skills' },
-      ]);
+      attachRuleExpander(
+        card,
+        `page2:${sec.key}`,
+        [
+          { value: 'attack', label: 'Attacks' },
+          { value: 'damage', label: 'Damage' },
+          { value: 'ac', label: 'AC' },
+          { value: 'fort', label: 'Fort' },
+          { value: 'ref', label: 'Ref' },
+          { value: 'will', label: 'Will' },
+          { value: 'init', label: 'Init' },
+          { value: 'skills', label: 'Skills' },
+        ],
+        hdrActions
+      );
       col2.appendChild(card);
     }
 
@@ -2109,7 +2465,7 @@ export function openCharacterSheet(
     xpHdr.className = 'pf-card-hdr';
     xpHdr.textContent = 'Experience Points';
     const xpRow = document.createElement('div');
-    xpRow.className = 'pf-formula-row';
+    xpRow.className = 'pf-xp-grid';
     xpRow.append(
       makeLabeledField(
         'Experience Points',
@@ -2130,13 +2486,9 @@ export function openCharacterSheet(
     col2.appendChild(xpCard);
     grid.appendChild(col2);
 
-    // 4. RIGHT COLUMN: SPELLS TABLE + SPELL LIST
+    // 4. RIGHT COLUMN: SPELLS TABLE + SORTED SPELL LIST (0–9, then A–Z)
     const col3 = document.createElement('div');
     col3.className = 'pf-card pf-spells-col';
-    const spHdr = document.createElement('div');
-    spHdr.className = 'pf-card-hdr';
-    const spTitle = document.createElement('span');
-    spTitle.textContent = 'Spells';
     const addSpBtn = document.createElement('button');
     addSpBtn.type = 'button';
     addSpBtn.className = 'mini-btn';
@@ -2152,10 +2504,14 @@ export function openCharacterSheet(
         prepared: 1,
         cast: 0,
       });
+      char.spells = sortSpells(char.spells);
       schedulePersist();
       renderAll();
     });
-    spHdr.append(spTitle, addSpBtn);
+    const { hdr: spHdr, actions: spHdrActions } = makeCardHeader(
+      'Spells',
+      addSpBtn
+    );
     col3.appendChild(spHdr);
 
     const castBar = document.createElement('div');
@@ -2202,19 +2558,50 @@ export function openCharacterSheet(
     );
     col3.appendChild(domIn);
 
-    for (const sp of char.spells) {
+    const sortedSpells = sortSpells(char.spells);
+    let lastLevel: number | null = null;
+    for (const sp of sortedSpells) {
+      const normLevel = Math.max(0, Math.min(9, Math.floor(sp.level || 0)));
+      if (normLevel !== lastLevel) {
+        lastLevel = normLevel;
+        const lvlHdr = document.createElement('div');
+        lvlHdr.className = 'pf-col-hdr';
+        lvlHdr.style.marginTop = '6px';
+        lvlHdr.style.paddingBottom = '2px';
+        lvlHdr.style.borderBottom = '1px solid rgba(255,255,255,0.12)';
+        lvlHdr.style.textAlign = 'left';
+        lvlHdr.textContent =
+          normLevel === 0
+            ? `Level 0 · Cantrips / Orisons (DC ${calc.spellDcByLevel(0)})`
+            : `Level ${normLevel} (DC ${calc.spellDcByLevel(normLevel)})`;
+        col3.appendChild(lvlHdr);
+      }
+
+      const spKey = `spell:${sp.id}`;
+      const spOpen = expandedSections.has(spKey);
       const row = document.createElement('div');
       row.className = 'pf-table-row';
-      row.style.gridTemplateColumns = '34px 1fr 48px auto 24px';
+      row.style.gridTemplateColumns = '32px 1fr auto auto auto 24px';
       const sLvl = makeBoxNum(sp.level, (n) => {
         sp.level = Math.max(0, Math.min(9, n));
+        char.spells = sortSpells(char.spells);
       });
       const sName = makeLineText(sp.name, (v) => {
         sp.name = v;
+        sp.ruleId = null;
+        char.spells = sortSpells(char.spells);
       });
-      const dcEl = document.createElement('span');
-      dcEl.className = 'pf-col-hdr';
-      dcEl.textContent = `DC ${calc.spellDcByLevel(sp.level)}`;
+      const spExpBtn = document.createElement('button');
+      spExpBtn.type = 'button';
+      spExpBtn.className = 'mini-btn mini-btn-xs';
+      spExpBtn.textContent = spOpen ? '▴' : '⚙';
+      spExpBtn.title = 'Expand spell notes / summary';
+      spExpBtn.addEventListener('click', () => {
+        if (expandedSections.has(spKey)) expandedSections.delete(spKey);
+        else expandedSections.add(spKey);
+        renderAll();
+      });
+      const spCodexBtn = makeCodexLaunchBtn(sp, { categories: ['magic'] });
       const castBtn = document.createElement('button');
       castBtn.type = 'button';
       castBtn.className = 'mini-btn';
@@ -2231,26 +2618,38 @@ export function openCharacterSheet(
       const delBtn = document.createElement('button');
       delBtn.type = 'button';
       delBtn.className = 'btn-danger-x';
-      delBtn.textContent = 'X';
+      delBtn.textContent = '✕';
       delBtn.disabled = !canEditCharacter(char);
       delBtn.addEventListener('click', () => {
         char.spells = char.spells.filter((x) => x.id !== sp.id);
         schedulePersist();
         renderAll();
       });
-      row.append(sLvl, sName, dcEl, castBtn, delBtn);
+      row.append(sLvl, sName, spExpBtn, spCodexBtn, castBtn, delBtn);
       col3.appendChild(row);
+      if (spOpen) {
+        const spNote = makeLineText(
+          sp.summary ?? '',
+          (v) => {
+            sp.summary = v;
+          },
+          'Spell notes / DC / effect...'
+        );
+        col3.appendChild(spNote);
+      }
     }
 
-    attachRuleExpander(col3, 'spells', []);
+    attachRuleExpander(col3, 'spells', [], spHdrActions);
     grid.appendChild(col3);
     pane.appendChild(grid);
   }
 
   function renderConfigTab(): void {
-    const pane = win.tabPanes['Config'];
-    pane.textContent = '';
+    const tabPane = win.tabPanes['Config'];
+    tabPane.textContent = '';
+    const pane = document.createElement('div');
     pane.className = 'pf-sheet';
+    tabPane.appendChild(pane);
     const calc = calculateCharacterStats(char);
 
     const clsCard = document.createElement('div');
@@ -2326,7 +2725,7 @@ export function openCharacterSheet(
       const delBtn = document.createElement('button');
       delBtn.type = 'button';
       delBtn.className = 'btn-danger-x';
-      delBtn.textContent = 'X';
+      delBtn.textContent = '✕';
       delBtn.disabled = !canEditCharacter(char);
       delBtn.addEventListener('click', () => {
         char.classes.splice(idx, 1);
@@ -2466,14 +2865,35 @@ export function openCharacterSheet(
     pane.appendChild(notesCard);
   }
 
+  function syncHeaderHp(): void {
+    const editable = canEditCharacter(char);
+    if (headerHpInput) {
+      if (document.activeElement !== headerHpInput) {
+        headerHpInput.value = String(char.hp.current);
+      }
+      headerHpInput.disabled = !editable;
+      headerHpInput.title = `Current HP (Max ${char.hp.max})`;
+    }
+    for (const btn of headerHpBtns) {
+      btn.disabled = !editable;
+    }
+  }
+
   function renderAll(): void {
     titleEl.textContent = `⠿ ${char.name}`;
+    syncHeaderHp();
     renderPage1();
     renderPage2();
     renderConfigTab();
   }
 
-  openSheets.set(char.id, { win, char, tokenId, renderAll });
+  const setChar = (next: Pf1eCharacter) => {
+    char = structuredClone(next);
+    const e = openSheets.get(char.id);
+    if (e) e.char = char;
+  };
+
+  openSheets.set(char.id, { win, char, tokenId, setChar, renderAll });
   renderAll();
   callbacks.onOpenChange?.();
 }

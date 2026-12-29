@@ -7,6 +7,7 @@ import {
   clearSession,
   createSession,
   hashPassword,
+  parseCookies,
   requireAdmin,
   requireAuth,
   requireCampaignMember,
@@ -17,18 +18,29 @@ import {
   type UserRole,
 } from './auth.js';
 import {
+  closeMainDb,
   db,
+  deleteBlobIfUnreferenced,
   ensureCampaignDefaultScene,
   recordAuditLog,
   seedCampaignDefaults,
 } from './db.js';
-import { pf1eDb } from './pf1eDb.js';
+import { closePf1eDb, pf1eDb } from './pf1eDb.js';
+import {
+  deleteBlobFile,
+  resolveBlobFilePath,
+  streamProtectedBlobFile,
+  writeBlobFile,
+} from './blobStore.js';
 import { parseBestiaryToCharacter } from './bestiaryParser.js';
+import { parseHeroLabBuffer } from './heroLabParser.js';
+import { registerGmApi } from './gmApi.js';
 import {
   attachRealtimeServer,
   broadcastDelta,
   broadcastGlobalEvent,
   broadcastSnapshotToAll,
+  disconnectUserSockets,
   doesUserControlCharacterToken,
   flushAuthoritativeStateNow,
   getAuthoritativeScene,
@@ -38,6 +50,7 @@ import {
 } from './gameState.js';
 import {
   createRateLimiter,
+  safeFetchExternal,
   sendProtectedBinary,
   validateImageMagicBytes,
   validateMapMediaMagicBytes,
@@ -45,6 +58,13 @@ import {
 
 const PORT = Number(process.env.PORT ?? 3001);
 const app = express();
+app.disable('x-powered-by');
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
 const server = http.createServer(app);
 
 app.use(express.json({ limit: '5mb' }));
@@ -103,9 +123,10 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true });
 });
 
-// Temporary dev shortcut: set to false (or DEV_AUTO_LOGIN=false) to re-enable login screen on fresh sessions
-const DEV_AUTO_LOGIN = process.env.DEV_AUTO_LOGIN !== 'false';
-const DEV_AUTO_CAMPAIGN = 'White Plume Mountain';
+// Dev auto-login disabled on kingmaker branch so player/GM login and campaign selection are always explicit
+const DEV_AUTO_LOGIN = false;
+const DEV_AUTO_CAMPAIGN =
+  process.env.DEV_AUTO_CAMPAIGN?.trim() || 'Kingmaker';
 
 // --- Auth (No self-registration; users are manually created by Admin) ---
 app.get('/api/auth/me', (req: AuthedRequest, res) => {
@@ -208,7 +229,11 @@ app.post('/api/auth/login', authLimiter, (req, res) => {
   });
 });
 
-app.post('/api/auth/logout', (req, res) => {
+app.post('/api/auth/logout', (req: AuthedRequest, res) => {
+  if (req.user) {
+    const token = parseCookies(req.headers.cookie).vtt_session;
+    disconnectUserSockets(req.user.id, undefined, token);
+  }
   clearSession(req, res);
   res.json({ ok: true });
 });
@@ -290,9 +315,9 @@ app.post(
 
     const cleanUser = (username ?? '').trim().toLowerCase();
     const cleanName = (displayName ?? '').trim() || cleanUser;
-    if (cleanUser.length < 2 || !password || password.length < 3) {
+    if (cleanUser.length < 2 || !password || password.length < 8) {
       res.status(400).json({
-        error: 'Username (min 2 chars) and password (min 3 chars) required',
+        error: 'Username (min 2 chars) and password (min 8 chars) required',
       });
       return;
     }
@@ -381,12 +406,14 @@ app.put(
         role === 'gm' ? 'gm' : 'player',
         targetId
       );
+      disconnectUserSockets(targetId);
     }
     if (isAdmin !== undefined) {
       db.prepare('UPDATE users SET is_admin = ? WHERE id = ?').run(
         isAdmin ? 1 : 0,
         targetId
       );
+      disconnectUserSockets(targetId);
     }
     if (isActive !== undefined) {
       db.prepare('UPDATE users SET is_active = ? WHERE id = ?').run(
@@ -395,13 +422,20 @@ app.put(
       );
       if (!isActive) {
         db.prepare('DELETE FROM sessions WHERE user_id = ?').run(targetId);
+        disconnectUserSockets(targetId);
       }
     }
-    if (password && password.length >= 3) {
+    if (password !== undefined && password.length > 0) {
+      if (password.length < 8) {
+        res.status(400).json({ error: 'Password must be at least 8 characters' });
+        return;
+      }
       db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(
         hashPassword(password),
         targetId
       );
+      db.prepare('DELETE FROM sessions WHERE user_id = ?').run(targetId);
+      disconnectUserSockets(targetId);
     }
 
     recordAuditLog({
@@ -541,24 +575,6 @@ app.post(
       `INSERT INTO campaign_members (campaign_id, user_id, role, status, joined_at)
        VALUES (?, ?, 'gm', 'active', ?)`
     ).run(campaignId, req.user!.id, now);
-
-    // Auto-assign default campaign roles: admin & jeff as gm, players as player
-    const defaultAssignments: Array<{ username: string; role: UserRole }> = [
-      { username: 'admin', role: 'gm' },
-      { username: 'jeff', role: 'gm' },
-      { username: 'players', role: 'player' },
-    ];
-    for (const entry of defaultAssignments) {
-      const u = db
-        .prepare('SELECT id FROM users WHERE username = ? AND is_active = 1')
-        .get(entry.username) as { id: number } | undefined;
-      if (u) {
-        db.prepare(
-          `INSERT OR IGNORE INTO campaign_members (campaign_id, user_id, role, status, joined_at)
-           VALUES (?, ?, ?, 'active', ?)`
-        ).run(campaignId, u.id, entry.role, now);
-      }
-    }
 
     seedCampaignDefaults(campaignId);
 
@@ -750,8 +766,12 @@ app.post('/api/campaigns/:id/enter', requireAuth, (req: AuthedRequest, res) => {
   });
 });
 
-app.post('/api/campaigns/leave', requireAuth, (req, res) => {
+app.post('/api/campaigns/leave', requireAuth, (req: AuthedRequest, res) => {
   setSessionCampaign(req, null);
+  if (req.user) {
+    const token = parseCookies(req.headers.cookie).vtt_session;
+    disconnectUserSockets(req.user.id, undefined, token);
+  }
   res.json({ ok: true });
 });
 
@@ -770,7 +790,7 @@ app.get('/api/users', requireCampaignMember, (req: AuthedRequest, res) => {
   res.json({ users: rows });
 });
 
-app.get('/api/audit', requireGm, (_req, res) => {
+app.get('/api/audit', requireAdmin, (_req, res) => {
   const logs = db
     .prepare(
       `SELECT id, user_id AS userId, username, action, target_type AS targetType,
@@ -815,7 +835,7 @@ app.get('/api/scenes', requireCampaignMember, (req: AuthedRequest, res) => {
   const scenes = db
     .prepare(
       `SELECT id, name, is_active AS isActive, is_default AS isDefault,
-              updated_at AS updatedAt, (map_blob IS NOT NULL) AS hasMap
+              updated_at AS updatedAt, (map_storage_path IS NOT NULL OR map_blob IS NOT NULL) AS hasMap
        FROM scenes WHERE campaign_id = ?
        ORDER BY is_default DESC, id ASC`
     )
@@ -1026,7 +1046,9 @@ app.patch(
 app.get('/api/maps', requireCampaignMember, (req: AuthedRequest, res) => {
   const rows = db
     .prepare(
-      `SELECT id, name, mime, LENGTH(blob) AS sizeBytes, created_at AS createdAt
+      `SELECT id, name, mime,
+              CASE WHEN size_bytes > 0 THEN size_bytes ELSE LENGTH(blob) END AS sizeBytes,
+              created_at AS createdAt
        FROM maps
        WHERE campaign_id = ?
        ORDER BY id DESC`
@@ -1038,15 +1060,24 @@ app.get('/api/maps', requireCampaignMember, (req: AuthedRequest, res) => {
 app.get('/api/maps/:id', requireCampaignMember, (req: AuthedRequest, res) => {
   const id = Number(req.params.id);
   const row = db
-    .prepare('SELECT blob, mime FROM maps WHERE id = ? AND campaign_id = ?')
+    .prepare('SELECT storage_path, blob, mime FROM maps WHERE id = ? AND campaign_id = ?')
     .get(id, req.user!.campaignId!) as
-    | { blob: Uint8Array; mime: string }
+    | { storage_path: string | null; blob: Uint8Array | null; mime: string }
     | undefined;
   if (!row) {
     res.status(404).end();
     return;
   }
-  sendProtectedBinary(res, row.blob, row.mime);
+  const diskPath = resolveBlobFilePath(row.storage_path);
+  if (diskPath) {
+    streamProtectedBlobFile(req, res, diskPath, row.mime);
+    return;
+  }
+  if (row.blob && row.blob.byteLength > 0) {
+    sendProtectedBinary(res, row.blob, row.mime);
+    return;
+  }
+  res.status(404).end();
 });
 
 app.post(
@@ -1074,12 +1105,22 @@ app.post(
     const cleanName = rawName.trim() || `Map ${Date.now()}`;
     const now = new Date().toISOString();
 
+    const storagePath = writeBlobFile('map', check.mime, body);
     const result = db
       .prepare(
-        `INSERT INTO maps (campaign_id, name, mime, blob, created_by, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`
+        `INSERT INTO maps (campaign_id, name, mime, blob, storage_path, size_bytes, created_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
       )
-      .run(campaignId, cleanName, check.mime, body, req.user!.id, now);
+      .run(
+        campaignId,
+        cleanName,
+        check.mime,
+        Buffer.alloc(0),
+        storagePath,
+        body.length,
+        req.user!.id,
+        now
+      );
 
     const mapId = Number(result.lastInsertRowid);
     const sceneIdParam = Number(req.query.sceneId);
@@ -1115,19 +1156,10 @@ app.post(
     }
 
     try {
-      const upstream = await fetch(cleanUrl);
-      if (!upstream.ok) {
-        res
-          .status(400)
-          .json({ error: `Could not fetch URL (${upstream.status})` });
-        return;
-      }
-      const arr = await upstream.arrayBuffer();
-      if (arr.byteLength > 250 * 1024 * 1024) {
-        res.status(413).json({ error: 'Remote map exceeds 250MB limit' });
-        return;
-      }
-      const buf = Buffer.from(arr);
+      const { buffer: buf } = await safeFetchExternal(cleanUrl, {
+        maxBytes: 250 * 1024 * 1024,
+        timeoutMs: 30_000,
+      });
       const check = validateMapMediaMagicBytes(buf);
       if (!check.valid || !check.mime) {
         res
@@ -1149,12 +1181,22 @@ app.post(
       }
 
       const now = new Date().toISOString();
+      const storagePath = writeBlobFile('map', check.mime, buf);
       const result = db
         .prepare(
-          `INSERT INTO maps (campaign_id, name, mime, blob, created_by, created_at)
-           VALUES (?, ?, ?, ?, ?, ?)`
+          `INSERT INTO maps (campaign_id, name, mime, blob, storage_path, size_bytes, created_by, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
         )
-        .run(campaignId, derivedName, check.mime, buf, req.user!.id, now);
+        .run(
+          campaignId,
+          derivedName,
+          check.mime,
+          Buffer.alloc(0),
+          storagePath,
+          buf.length,
+          req.user!.id,
+          now
+        );
 
       const mapId = Number(result.lastInsertRowid);
       broadcastDelta(campaignId, { type: 'handout:updated' }, req.user!.id);
@@ -1185,9 +1227,9 @@ app.post(
     const { mapId } = req.body as { mapId?: number };
 
     const mapRow = db
-      .prepare('SELECT blob, mime FROM maps WHERE id = ? AND campaign_id = ?')
+      .prepare('SELECT storage_path, blob, mime FROM maps WHERE id = ? AND campaign_id = ?')
       .get(Number(mapId), campaignId) as
-      | { blob: Uint8Array; mime: string }
+      | { storage_path: string | null; blob: Uint8Array | null; mime: string }
       | undefined;
     if (!mapRow) {
       res.status(404).json({ error: 'Saved map not found' });
@@ -1202,11 +1244,19 @@ app.post(
       return;
     }
 
-    db.prepare(
-      'UPDATE scenes SET map_blob = ?, map_mime = ?, map_id = ?, updated_at = ? WHERE id = ?'
-    ).run(mapRow.blob, mapRow.mime, Number(mapId), new Date().toISOString(), sceneId);
+    let storagePath = mapRow.storage_path;
+    if (!storagePath && mapRow.blob && mapRow.blob.byteLength > 0) {
+      storagePath = writeBlobFile(`map-${Number(mapId)}`, mapRow.mime, mapRow.blob);
+      db.prepare(
+        'UPDATE maps SET storage_path = ?, size_bytes = ?, blob = zeroblob(0) WHERE id = ?'
+      ).run(storagePath, mapRow.blob.byteLength, Number(mapId));
+    }
 
-    markBlobUpdated(campaignId, 'map', req.user!.id);
+    db.prepare(
+      'UPDATE scenes SET map_storage_path = ?, map_blob = NULL, map_mime = ?, map_id = ?, updated_at = ? WHERE id = ?'
+    ).run(storagePath, mapRow.mime, Number(mapId), new Date().toISOString(), sceneId);
+
+    markBlobUpdated(campaignId, 'map', req.user!.id, sceneId);
     res.json({ ok: true });
   }
 );
@@ -1270,6 +1320,9 @@ app.delete(
   (req: AuthedRequest, res) => {
     const campaignId = req.user!.campaignId!;
     const id = Number(req.params.id);
+    const oldMap = db
+      .prepare('SELECT storage_path FROM maps WHERE id = ? AND campaign_id = ?')
+      .get(id, campaignId) as { storage_path: string | null } | undefined;
     db.prepare('DELETE FROM maps WHERE id = ? AND campaign_id = ?').run(
       id,
       campaignId
@@ -1277,6 +1330,9 @@ app.delete(
     db.prepare(
       'DELETE FROM handouts WHERE linked_map_id = ? AND campaign_id = ?'
     ).run(id, campaignId);
+    if (oldMap?.storage_path) {
+      deleteBlobIfUnreferenced(oldMap.storage_path);
+    }
     broadcastDelta(campaignId, { type: 'handout:updated' }, req.user!.id);
     res.json({ ok: true });
   }
@@ -1368,9 +1424,16 @@ app.put(
       return;
     }
 
+    const prevSceneMap = db
+      .prepare('SELECT map_storage_path FROM scenes WHERE id = ?')
+      .get(id) as { map_storage_path: string | null } | undefined;
+    const mapStorage = writeBlobFile(`scene-map-${id}`, check.mime, body);
     db.prepare(
-      'UPDATE scenes SET map_blob = ?, map_mime = ?, updated_at = ? WHERE id = ?'
-    ).run(body, check.mime, new Date().toISOString(), id);
+      'UPDATE scenes SET map_storage_path = ?, map_blob = NULL, map_mime = ?, updated_at = ? WHERE id = ?'
+    ).run(mapStorage, check.mime, new Date().toISOString(), id);
+    if (prevSceneMap?.map_storage_path && prevSceneMap.map_storage_path !== mapStorage) {
+      deleteBlobIfUnreferenced(prevSceneMap.map_storage_path);
+    }
 
     recordAuditLog({
       userId: req.user!.id,
@@ -1382,7 +1445,7 @@ app.put(
       ipAddress: req.ip,
     });
 
-    markBlobUpdated(campaignId, 'map', req.user!.id);
+    markBlobUpdated(campaignId, 'map', req.user!.id, id);
     res.json({ ok: true, size: body.length });
   }
 );
@@ -1394,24 +1457,38 @@ app.get(
     const id = Number(req.params.id);
     const row = db
       .prepare(
-        'SELECT map_blob, map_mime FROM scenes WHERE id = ? AND campaign_id = ?'
+        'SELECT map_storage_path, map_blob, map_mime FROM scenes WHERE id = ? AND campaign_id = ?'
       )
       .get(id, req.user!.campaignId!) as
-      | { map_blob: Uint8Array | null; map_mime: string | null }
+      | {
+          map_storage_path: string | null;
+          map_blob: Uint8Array | null;
+          map_mime: string | null;
+        }
       | undefined;
 
-    if (!row || !row.map_blob) {
+    if (!row) {
       res.status(404).end();
       return;
     }
 
-    sendProtectedBinary(res, row.map_blob, row.map_mime || 'image/png');
+    const mime = row.map_mime || 'image/png';
+    const diskPath = resolveBlobFilePath(row.map_storage_path);
+    if (diskPath) {
+      streamProtectedBlobFile(req, res, diskPath, mime);
+      return;
+    }
+    if (row.map_blob && row.map_blob.byteLength > 0) {
+      sendProtectedBinary(res, row.map_blob, mime);
+      return;
+    }
+    res.status(404).end();
   }
 );
 
 app.put(
   '/api/scenes/:id/fog',
-  requireCampaignMember,
+  requireGm,
   uploadLimiter,
   express.raw({ type: '*/*', limit: '25mb' }),
   (req: AuthedRequest, res) => {
@@ -1432,11 +1509,18 @@ app.put(
       return;
     }
 
+    const prevFog = db
+      .prepare('SELECT fog_storage_path FROM scenes WHERE id = ?')
+      .get(id) as { fog_storage_path: string | null } | undefined;
+    const fogStorage = writeBlobFile(`scene-fog-${id}`, 'image/png', body);
     db.prepare(
-      'UPDATE scenes SET fog_blob = ?, updated_at = ? WHERE id = ?'
-    ).run(body, new Date().toISOString(), id);
+      'UPDATE scenes SET fog_storage_path = ?, fog_blob = NULL, updated_at = ? WHERE id = ?'
+    ).run(fogStorage, new Date().toISOString(), id);
+    if (prevFog?.fog_storage_path && prevFog.fog_storage_path !== fogStorage) {
+      deleteBlobFile(prevFog.fog_storage_path);
+    }
 
-    markBlobUpdated(campaignId, 'fog', req.user!.id);
+    markBlobUpdated(campaignId, 'fog', req.user!.id, id);
     res.json({ ok: true });
   }
 );
@@ -1447,17 +1531,28 @@ app.get(
   (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
     const row = db
-      .prepare('SELECT fog_blob FROM scenes WHERE id = ? AND campaign_id = ?')
+      .prepare(
+        'SELECT fog_storage_path, fog_blob FROM scenes WHERE id = ? AND campaign_id = ?'
+      )
       .get(id, req.user!.campaignId!) as
-      | { fog_blob: Uint8Array | null }
+      | { fog_storage_path: string | null; fog_blob: Uint8Array | null }
       | undefined;
 
-    if (!row || !row.fog_blob) {
+    if (!row) {
       res.status(404).end();
       return;
     }
 
-    sendProtectedBinary(res, row.fog_blob, 'image/png');
+    const diskPath = resolveBlobFilePath(row.fog_storage_path);
+    if (diskPath) {
+      streamProtectedBlobFile(req, res, diskPath, 'image/png');
+      return;
+    }
+    if (row.fog_blob && row.fog_blob.byteLength > 0) {
+      sendProtectedBinary(res, row.fog_blob, 'image/png');
+      return;
+    }
+    res.status(404).end();
   }
 );
 
@@ -1484,11 +1579,21 @@ app.put(
       return;
     }
 
+    const prevPaint = db
+      .prepare('SELECT paint_storage_path FROM scenes WHERE id = ?')
+      .get(id) as { paint_storage_path: string | null } | undefined;
+    const paintStorage = writeBlobFile(`scene-paint-${id}`, 'image/png', body);
     db.prepare(
-      'UPDATE scenes SET paint_blob = ?, updated_at = ? WHERE id = ?'
-    ).run(body, new Date().toISOString(), id);
+      'UPDATE scenes SET paint_storage_path = ?, paint_blob = NULL, updated_at = ? WHERE id = ?'
+    ).run(paintStorage, new Date().toISOString(), id);
+    if (
+      prevPaint?.paint_storage_path &&
+      prevPaint.paint_storage_path !== paintStorage
+    ) {
+      deleteBlobFile(prevPaint.paint_storage_path);
+    }
 
-    markBlobUpdated(campaignId, 'paint', req.user!.id);
+    markBlobUpdated(campaignId, 'paint', req.user!.id, id);
     res.json({ ok: true });
   }
 );
@@ -1500,18 +1605,27 @@ app.get(
     const id = Number(req.params.id);
     const row = db
       .prepare(
-        'SELECT paint_blob FROM scenes WHERE id = ? AND campaign_id = ?'
+        'SELECT paint_storage_path, paint_blob FROM scenes WHERE id = ? AND campaign_id = ?'
       )
       .get(id, req.user!.campaignId!) as
-      | { paint_blob: Uint8Array | null }
+      | { paint_storage_path: string | null; paint_blob: Uint8Array | null }
       | undefined;
 
-    if (!row || !row.paint_blob) {
+    if (!row) {
       res.status(404).end();
       return;
     }
 
-    sendProtectedBinary(res, row.paint_blob, 'image/png');
+    const diskPath = resolveBlobFilePath(row.paint_storage_path);
+    if (diskPath) {
+      streamProtectedBlobFile(req, res, diskPath, 'image/png');
+      return;
+    }
+    if (row.paint_blob && row.paint_blob.byteLength > 0) {
+      sendProtectedBinary(res, row.paint_blob, 'image/png');
+      return;
+    }
+    res.status(404).end();
   }
 );
 
@@ -1816,6 +1930,155 @@ app.get('/api/rules/pf1e/tree', requireAuth, (req: AuthedRequest, res) => {
   res.json({ nodes });
 });
 
+app.get('/api/rules/pf1e/catalog/sources', requireAuth, (_req, res) => {
+  const sourceBooks = pf1eDb
+    .prepare(
+      `SELECT source_book AS name, COUNT(*) AS count
+       FROM pf1e_rules
+       WHERE source_book != ''
+       GROUP BY source_book
+       ORDER BY count DESC, source_book ASC`
+    )
+    .all() as Array<{ name: string; count: number }>;
+
+  const publishers = pf1eDb
+    .prepare(
+      `SELECT publisher AS name, COUNT(*) AS count
+       FROM pf1e_rules
+       GROUP BY publisher
+       ORDER BY count DESC, publisher ASC`
+    )
+    .all() as Array<{ name: string; count: number }>;
+
+  const kinds = pf1eDb
+    .prepare(
+      `SELECT json_extract(structured_json, '$.kind') AS name, COUNT(*) AS count
+       FROM pf1e_rules
+       WHERE json_extract(structured_json, '$.kind') IS NOT NULL
+       GROUP BY name
+       ORDER BY count DESC, name ASC`
+    )
+    .all() as Array<{ name: string; count: number }>;
+
+  const tagCounts = new Map<string, number>();
+  const tagRows = pf1eDb
+    .prepare("SELECT tags_json FROM pf1e_rules WHERE tags_json != '[]'")
+    .all() as Array<{ tags_json: string }>;
+  for (const r of tagRows) {
+    try {
+      const arr = JSON.parse(r.tags_json) as unknown[];
+      for (const t of arr) {
+        const k = String(t).trim().toLowerCase();
+        if (k) tagCounts.set(k, (tagCounts.get(k) ?? 0) + 1);
+      }
+    } catch {
+      // ignore invalid json
+    }
+  }
+  const tags = Array.from(tagCounts.entries())
+    .map(([name, count]) => ({ name, count }))
+    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+
+  res.json({ sourceBooks, publishers, kinds, tags });
+});
+
+app.get('/api/rules/pf1e/catalog/:kind', requireAuth, (req: AuthedRequest, res) => {
+  const kind = String(req.params.kind || '').trim().toLowerCase();
+  const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+  const parseCsv = (v: unknown): string[] =>
+    typeof v === 'string'
+      ? v
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : [];
+
+  const publishers = parseCsv(req.query.publishers);
+  const includeBooks = parseCsv(req.query.includeBooks);
+  const excludeBooks = parseCsv(req.query.excludeBooks);
+  const includeTags = parseCsv(req.query.includeTags).map((s) => s.toLowerCase());
+  const excludeTags = parseCsv(req.query.excludeTags).map((s) => s.toLowerCase());
+  const limit = Math.min(2000, Math.max(1, Number(req.query.limit) || 500));
+
+  const where: string[] = ["json_extract(structured_json, '$.kind') = ?"];
+  const params: Array<string | number> = [kind];
+
+  if (q) {
+    where.push('lower(title) LIKE ?');
+    params.push(`%${q}%`);
+  }
+  if (publishers.length > 0) {
+    where.push(`publisher IN (${publishers.map(() => '?').join(',')})`);
+    params.push(...publishers);
+  }
+  if (includeBooks.length > 0) {
+    where.push(`source_book IN (${includeBooks.map(() => '?').join(',')})`);
+    params.push(...includeBooks);
+  }
+  if (excludeBooks.length > 0) {
+    where.push(`source_book NOT IN (${excludeBooks.map(() => '?').join(',')})`);
+    params.push(...excludeBooks);
+  }
+
+  const rows = pf1eDb
+    .prepare(
+      `SELECT id, slug, title, category, subcategory, summary, source_book AS sourceBook,
+              publisher, tags_json AS tagsJson, structured_json AS structuredJson
+       FROM pf1e_rules
+       WHERE ${where.join(' AND ')}
+       ORDER BY title ASC
+       LIMIT ?`
+    )
+    .all(...params, limit) as Array<{
+    id: number;
+    slug: string;
+    title: string;
+    category: string;
+    subcategory: string;
+    summary: string;
+    sourceBook: string;
+    publisher: string;
+    tagsJson: string;
+    structuredJson: string;
+  }>;
+
+  const items = [];
+  for (const r of rows) {
+    let tags: string[] = [];
+    let structured: Record<string, unknown> = {};
+    try {
+      tags = JSON.parse(r.tagsJson || '[]') as string[];
+    } catch {
+      tags = [];
+    }
+    if (includeTags.length > 0 && !includeTags.some((t) => tags.includes(t))) {
+      continue;
+    }
+    if (excludeTags.length > 0 && excludeTags.some((t) => tags.includes(t))) {
+      continue;
+    }
+    try {
+      structured = JSON.parse(r.structuredJson || '{}') as Record<string, unknown>;
+    } catch {
+      structured = {};
+    }
+    items.push({
+      id: r.id,
+      slug: r.slug,
+      title: r.title,
+      category: r.category,
+      subcategory: r.subcategory,
+      summary: r.summary,
+      sourceBook: r.sourceBook,
+      publisher: r.publisher,
+      tags,
+      structured,
+    });
+  }
+
+  res.json({ items });
+});
+
 app.get('/api/rules/pf1e/:id', requireAuth, (req: AuthedRequest, res) => {
   const param = String(req.params.id).trim();
   const campaignId = req.user?.campaignId ?? null;
@@ -2000,7 +2263,7 @@ app.post(
 
 app.patch(
   '/api/rules/pf1e/:id',
-  requireGm,
+  requireAdmin,
   sensitiveLimiter,
   (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
@@ -2085,7 +2348,7 @@ app.patch(
 
 app.delete(
   '/api/rules/pf1e/:id',
-  requireGm,
+  requireAdmin,
   sensitiveLimiter,
   (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
@@ -2116,15 +2379,52 @@ function serializeCharacterRow(row: {
   };
 }
 
-function canModifyCharacter(
+function isUserActiveCampaignMember(
+  user: AuthedRequest['user'],
+  campaignId: number
+): boolean {
+  if (!user) return false;
+  if (user.isAdmin) return true;
+  const row = db
+    .prepare(
+      `SELECT 1 FROM campaign_members
+       WHERE campaign_id = ? AND user_id = ? AND status = 'active' LIMIT 1`
+    )
+    .get(campaignId, user.id);
+  return Boolean(row);
+}
+
+function canViewCharacter(
   user: AuthedRequest['user'],
   ownerId: number | null,
   category: string,
+  characterId: number
+): boolean {
+  if (!user) return false;
+  if (user.isAdmin || user.role === 'gm') return true;
+  if (ownerId === user.id) return true;
+  if (doesUserControlCharacterToken(user, characterId)) return true;
+  if (category === 'pc' && user.campaignId !== null) {
+    const linked = db
+      .prepare(
+        `SELECT 1 FROM campaign_characters
+         WHERE campaign_id = ? AND character_id = ? LIMIT 1`
+      )
+      .get(user.campaignId, characterId);
+    if (linked) return true;
+  }
+  return false;
+}
+
+function canModifyCharacter(
+  user: AuthedRequest['user'],
+  ownerId: number | null,
+  _category: string,
   characterId?: number
 ): boolean {
   if (!user) return false;
   if (user.isAdmin || user.role === 'gm') return true;
-  if (category === 'pc' || ownerId === user.id) return true;
+  if (ownerId === user.id) return true;
   if (
     characterId !== undefined &&
     doesUserControlCharacterToken(user, characterId)
@@ -2134,14 +2434,127 @@ function canModifyCharacter(
   return false;
 }
 
-app.get('/api/characters', requireAuth, (_req, res) => {
+function getCampaignLinksForCharacters(): Map<
+  number,
+  Array<{ campaignId: number; campaignName: string; category: string }>
+> {
   const rows = db
     .prepare(
-      `SELECT id, owner_id, category, name, data_json, created_at, updated_at
-       FROM characters
-       ORDER BY category ASC, name ASC`
+      `SELECT cc.character_id AS characterId, cc.campaign_id AS campaignId,
+              c.name AS campaignName, cc.category
+       FROM campaign_characters cc
+       JOIN campaigns c ON c.id = cc.campaign_id
+       ORDER BY c.id ASC`
     )
     .all() as Array<{
+    characterId: number;
+    campaignId: number;
+    campaignName: string;
+    category: string;
+  }>;
+  const map = new Map<
+    number,
+    Array<{ campaignId: number; campaignName: string; category: string }>
+  >();
+  for (const r of rows) {
+    if (!map.has(r.characterId)) map.set(r.characterId, []);
+    map.get(r.characterId)!.push({
+      campaignId: r.campaignId,
+      campaignName: r.campaignName,
+      category: r.category,
+    });
+  }
+  return map;
+}
+
+app.get('/api/characters', requireAuth, (req: AuthedRequest, res) => {
+  const scope = typeof req.query.scope === 'string' ? req.query.scope : '';
+  const campaignId = req.user?.campaignId ?? null;
+  const allLinksMap = getCampaignLinksForCharacters();
+  const isAdmin = Boolean(req.user?.isAdmin);
+  const allowedCampaignIds = isAdmin
+    ? null
+    : new Set(
+        (
+          db
+            .prepare(
+              `SELECT campaign_id FROM campaign_members
+               WHERE user_id = ? AND status = 'active'`
+            )
+            .all(req.user!.id) as Array<{ campaign_id: number }>
+        ).map((r) => r.campaign_id)
+      );
+  const scopedLinks = (charId: number) => {
+    const list = allLinksMap.get(charId) ?? [];
+    return allowedCampaignIds
+      ? list.filter((c) => allowedCampaignIds.has(c.campaignId))
+      : list;
+  };
+
+  if (scope === 'vault' || !campaignId) {
+    const isGmOrAdmin = isAdmin || req.user?.role === 'gm';
+    const rawRows = db
+      .prepare(
+        `SELECT id, owner_id, category, name, data_json, created_at, updated_at
+         FROM characters
+         WHERE category != 'mob'
+         ORDER BY category ASC, name ASC`
+      )
+      .all() as Array<{
+      id: number;
+      owner_id: number | null;
+      category: string;
+      name: string;
+      data_json: string;
+      created_at: string;
+      updated_at: string;
+    }>;
+    const rows = isGmOrAdmin
+      ? rawRows
+      : rawRows.filter((r) =>
+          canViewCharacter(req.user, r.owner_id, r.category, r.id)
+        );
+    res.json({
+      characters: rows.map((r) => ({
+        ...serializeCharacterRow(r),
+        campaigns: scopedLinks(r.id),
+      })),
+    });
+    return;
+  }
+
+  const sceneIdParam = Number(req.query.sceneId);
+  const sceneId =
+    Number.isInteger(sceneIdParam) && sceneIdParam > 0 ? sceneIdParam : null;
+
+  const rawRows = (
+    sceneId !== null
+      ? db
+          .prepare(
+            `SELECT ch.id, ch.owner_id, cc.category, ch.name, ch.data_json, ch.created_at, ch.updated_at
+             FROM campaign_characters cc
+             JOIN characters ch ON ch.id = cc.character_id
+             WHERE cc.campaign_id = ?
+               AND (
+                 cc.category != 'mob'
+                 OR EXISTS (
+                   SELECT 1 FROM scene_mobs sm
+                   WHERE sm.scene_id = ? AND sm.character_id = ch.id
+                 )
+               )
+             ORDER BY cc.category ASC, ch.name ASC`
+          )
+          .all(campaignId, sceneId)
+      : db
+          .prepare(
+            `SELECT ch.id, ch.owner_id, cc.category, ch.name, ch.data_json, ch.created_at, ch.updated_at
+             FROM campaign_characters cc
+             JOIN characters ch ON ch.id = cc.character_id
+             WHERE cc.campaign_id = ?
+             ORDER BY cc.category ASC, ch.name ASC`
+          )
+          .all(campaignId)
+  ) as Array<{
     id: number;
     owner_id: number | null;
     category: string;
@@ -2150,10 +2563,18 @@ app.get('/api/characters', requireAuth, (_req, res) => {
     created_at: string;
     updated_at: string;
   }>;
-  res.json({ characters: rows.map(serializeCharacterRow) });
+  const rows = rawRows.filter((r) =>
+    canViewCharacter(req.user, r.owner_id, r.category, r.id)
+  );
+  res.json({
+    characters: rows.map((r) => ({
+      ...serializeCharacterRow(r),
+      campaigns: scopedLinks(r.id),
+    })),
+  });
 });
 
-app.get('/api/characters/:id', requireAuth, (req, res) => {
+app.get('/api/characters/:id', requireAuth, (req: AuthedRequest, res) => {
   const id = Number(req.params.id);
   const row = db
     .prepare(
@@ -2173,6 +2594,10 @@ app.get('/api/characters/:id', requireAuth, (req, res) => {
     | undefined;
   if (!row) {
     res.status(404).json({ error: 'Character not found' });
+    return;
+  }
+  if (!canViewCharacter(req.user, row.owner_id, row.category, row.id)) {
+    res.status(403).json({ error: 'Permission denied' });
     return;
   }
   res.json({ character: serializeCharacterRow(row) });
@@ -2204,6 +2629,11 @@ app.post(
     delete dataObj.id;
     delete dataObj.createdAt;
     delete dataObj.updatedAt;
+    delete dataObj.sceneId;
+
+    const sceneIdRaw = Number(body.sceneId);
+    const linkSceneId =
+      Number.isInteger(sceneIdRaw) && sceneIdRaw > 0 ? sceneIdRaw : null;
 
     const result = db
       .prepare(
@@ -2213,6 +2643,27 @@ app.post(
       .run(ownerId, category, name, JSON.stringify(dataObj), now, now);
 
     const id = Number(result.lastInsertRowid);
+    const linkCampaignId =
+      typeof body.campaignId === 'number'
+        ? body.campaignId
+        : req.user?.campaignId ?? null;
+    if (linkCampaignId && !isUserActiveCampaignMember(req.user, linkCampaignId)) {
+      res.status(403).json({ error: 'Not a member of target campaign' });
+      return;
+    }
+    if (linkCampaignId) {
+      db.prepare(
+        `INSERT OR IGNORE INTO campaign_characters (campaign_id, character_id, category, added_by, added_at)
+         VALUES (?, ?, ?, ?, ?)`
+      ).run(linkCampaignId, id, category, req.user!.id, now);
+    }
+    if (category === 'mob' && linkSceneId) {
+      db.prepare(
+        `INSERT OR IGNORE INTO scene_mobs (scene_id, character_id, added_at)
+         VALUES (?, ?, ?)`
+      ).run(linkSceneId, id, now);
+    }
+
     const created = db
       .prepare(
         `SELECT id, owner_id, category, name, data_json, created_at, updated_at
@@ -2229,7 +2680,7 @@ app.post(
     };
 
     const character = serializeCharacterRow(created);
-    broadcastGlobalEvent({ type: 'character:changed', action: 'upsert', character });
+    broadcastGlobalEvent({ type: 'character:changed', action: 'upsert', characterId: character.id });
     res.status(201).json({ character });
   }
 );
@@ -2239,10 +2690,14 @@ app.post(
   requireGm,
   sensitiveLimiter,
   (req: AuthedRequest, res) => {
-    const { ruleId, category } = req.body as {
+    const { ruleId, category, sceneId } = req.body as {
       ruleId?: number;
       category?: 'npc' | 'mob';
+      sceneId?: number;
     };
+    const sceneIdNum = Number(sceneId);
+    const linkSceneId =
+      Number.isInteger(sceneIdNum) && sceneIdNum > 0 ? sceneIdNum : null;
     const row = pf1eDb
       .prepare(
         'SELECT id, title, content_html AS contentHtml, structured_json AS structuredJson FROM pf1e_rules WHERE id = ?'
@@ -2256,6 +2711,40 @@ app.post(
     }
 
     const targetCat = category === 'npc' ? 'npc' : 'mob';
+    const now = new Date().toISOString();
+
+    if (targetCat === 'mob' && req.user?.campaignId && linkSceneId) {
+      const existingMob = db
+        .prepare(
+          `SELECT ch.id, ch.owner_id, cc.category, ch.name, ch.data_json, ch.created_at, ch.updated_at
+           FROM campaign_characters cc
+           JOIN characters ch ON ch.id = cc.character_id
+           WHERE cc.campaign_id = ? AND cc.category = 'mob' AND lower(ch.name) = lower(?)
+           LIMIT 1`
+        )
+        .get(req.user.campaignId, row.title.trim()) as
+        | {
+            id: number;
+            owner_id: number | null;
+            category: string;
+            name: string;
+            data_json: string;
+            created_at: string;
+            updated_at: string;
+          }
+        | undefined;
+      if (existingMob) {
+        db.prepare(
+          `INSERT OR IGNORE INTO scene_mobs (scene_id, character_id, added_at)
+           VALUES (?, ?, ?)`
+        ).run(linkSceneId, existingMob.id, now);
+        const character = serializeCharacterRow(existingMob);
+        broadcastGlobalEvent({ type: 'character:changed', action: 'upsert', characterId: character.id });
+        res.status(200).json({ character });
+        return;
+      }
+    }
+
     const baseParsed = parseBestiaryToCharacter({
       title: row.title,
       contentHtml: row.contentHtml,
@@ -2273,7 +2762,6 @@ app.post(
     }
     const parsed = avatarUrl ? { ...baseParsed, avatarUrl } : baseParsed;
 
-    const now = new Date().toISOString();
     const result = db
       .prepare(
         `INSERT INTO characters (owner_id, category, name, data_json, created_at, updated_at)
@@ -2289,6 +2777,18 @@ app.post(
       );
 
     const id = Number(result.lastInsertRowid);
+    if (req.user?.campaignId) {
+      db.prepare(
+        `INSERT OR IGNORE INTO campaign_characters (campaign_id, character_id, category, added_by, added_at)
+         VALUES (?, ?, ?, ?, ?)`
+      ).run(req.user.campaignId, id, parsed.category, req.user.id, now);
+    }
+    if (targetCat === 'mob' && linkSceneId) {
+      db.prepare(
+        `INSERT OR IGNORE INTO scene_mobs (scene_id, character_id, added_at)
+         VALUES (?, ?, ?)`
+      ).run(linkSceneId, id, now);
+    }
     const created = db
       .prepare(
         `SELECT id, owner_id, category, name, data_json, created_at, updated_at
@@ -2305,8 +2805,316 @@ app.post(
     };
 
     const character = serializeCharacterRow(created);
-    broadcastGlobalEvent({ type: 'character:changed', action: 'upsert', character });
+    broadcastGlobalEvent({ type: 'character:changed', action: 'upsert', characterId: character.id });
     res.status(201).json({ character });
+  }
+);
+
+app.post(
+  '/api/characters/:id/campaigns',
+  requireAuth,
+  sensitiveLimiter,
+  (req: AuthedRequest, res) => {
+    const characterId = Number(req.params.id);
+    const body = req.body as { campaignId?: number; category?: string };
+    const campaignId = Number(body.campaignId ?? req.user?.campaignId ?? 0);
+    const category =
+      body.category === 'npc' || body.category === 'mob' ? body.category : 'pc';
+    if (!campaignId) {
+      res.status(400).json({ error: 'campaignId is required' });
+      return;
+    }
+    if (!isUserActiveCampaignMember(req.user, campaignId)) {
+      res.status(403).json({ error: 'Not a member of target campaign' });
+      return;
+    }
+    const existing = db
+      .prepare('SELECT id, owner_id, category FROM characters WHERE id = ?')
+      .get(characterId) as
+      | { id: number; owner_id: number | null; category: string }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Character not found' });
+      return;
+    }
+    if (!canViewCharacter(req.user, existing.owner_id, existing.category, existing.id)) {
+      res.status(403).json({ error: 'Permission denied' });
+      return;
+    }
+    if (!canModifyCharacter(req.user, existing.owner_id, existing.category, existing.id)) {
+      res.status(403).json({ error: 'Permission denied' });
+      return;
+    }
+    const now = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO campaign_characters (campaign_id, character_id, category, added_by, added_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(campaign_id, character_id) DO UPDATE SET category = excluded.category`
+    ).run(campaignId, characterId, category, req.user!.id, now);
+    broadcastGlobalEvent({ type: 'character:changed', action: 'upsert', characterId });
+    res.json({ ok: true, campaignId, characterId, category });
+  }
+);
+
+app.delete(
+  '/api/characters/:id/campaigns/:campaignId',
+  requireAuth,
+  sensitiveLimiter,
+  (req: AuthedRequest, res) => {
+    const characterId = Number(req.params.id);
+    const campaignId = Number(req.params.campaignId);
+    const existing = db
+      .prepare('SELECT id, owner_id, category FROM characters WHERE id = ?')
+      .get(characterId) as
+      | { id: number; owner_id: number | null; category: string }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Character not found' });
+      return;
+    }
+    if (!canViewCharacter(req.user, existing.owner_id, existing.category, existing.id)) {
+      res.status(403).json({ error: 'Permission denied' });
+      return;
+    }
+    if (!canModifyCharacter(req.user, existing.owner_id, existing.category, existing.id)) {
+      res.status(403).json({ error: 'Permission denied' });
+      return;
+    }
+    if (!isUserActiveCampaignMember(req.user, campaignId)) {
+      res.status(403).json({ error: 'Not a member of target campaign' });
+      return;
+    }
+    db.prepare(
+      'DELETE FROM campaign_characters WHERE campaign_id = ? AND character_id = ?'
+    ).run(campaignId, characterId);
+    broadcastGlobalEvent({ type: 'character:changed', action: 'upsert', characterId });
+    res.json({ ok: true });
+  }
+);
+
+app.post(
+  '/api/characters/:id/clone',
+  requireAuth,
+  sensitiveLimiter,
+  (req: AuthedRequest, res) => {
+    const sourceId = Number(req.params.id);
+    const body = req.body as {
+      name?: string;
+      category?: string;
+      campaignId?: number | null;
+    };
+    const existing = db
+      .prepare(
+        `SELECT id, owner_id, category, name, data_json
+         FROM characters WHERE id = ?`
+      )
+      .get(sourceId) as
+      | {
+          id: number;
+          owner_id: number | null;
+          category: string;
+          name: string;
+          data_json: string;
+        }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Character not found' });
+      return;
+    }
+    if (!canViewCharacter(req.user, existing.owner_id, existing.category, existing.id)) {
+      res.status(403).json({ error: 'Permission denied' });
+      return;
+    }
+
+    const isGmOrAdmin =
+      Boolean(req.user?.isAdmin) || req.user?.role === 'gm';
+    const nextCategory =
+      body.category === 'npc' || body.category === 'mob' || body.category === 'pc'
+        ? isGmOrAdmin || body.category === 'pc'
+          ? body.category
+          : 'pc'
+        : existing.category;
+    const nextName =
+      String(body.name ?? '').trim() || `${existing.name} (Copy)`;
+    const prevData = JSON.parse(existing.data_json || '{}') as Record<
+      string,
+      unknown
+    >;
+    const nextData: Record<string, unknown> = {
+      ...prevData,
+      name: nextName,
+      category: nextCategory,
+      ownerId: req.user!.id,
+    };
+    delete nextData.id;
+    delete nextData.createdAt;
+    delete nextData.updatedAt;
+
+    const now = new Date().toISOString();
+    const ins = db
+      .prepare(
+        `INSERT INTO characters (owner_id, category, name, data_json, source_format, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'clone', ?, ?)`
+      )
+      .run(
+        req.user!.id,
+        nextCategory,
+        nextName,
+        JSON.stringify(nextData),
+        now,
+        now
+      );
+    const newId = Number(ins.lastInsertRowid);
+    const targetCampaignId =
+      body.campaignId === null
+        ? null
+        : typeof body.campaignId === 'number'
+          ? body.campaignId
+          : req.user?.campaignId ?? null;
+    if (targetCampaignId) {
+      db.prepare(
+        `INSERT OR IGNORE INTO campaign_characters (campaign_id, character_id, category, added_by, added_at)
+         VALUES (?, ?, ?, ?, ?)`
+      ).run(targetCampaignId, newId, nextCategory, req.user!.id, now);
+    }
+
+    const created = db
+      .prepare(
+        `SELECT id, owner_id, category, name, data_json, created_at, updated_at
+         FROM characters WHERE id = ?`
+      )
+      .get(newId) as {
+      id: number;
+      owner_id: number | null;
+      category: string;
+      name: string;
+      data_json: string;
+      created_at: string;
+      updated_at: string;
+    };
+    const character = serializeCharacterRow(created);
+    broadcastGlobalEvent({ type: 'character:changed', action: 'upsert', characterId: character.id });
+    res.status(201).json({ character });
+  }
+);
+
+app.post(
+  '/api/characters/import-herolab',
+  requireAuth,
+  sensitiveLimiter,
+  express.raw({ type: '*/*', limit: '25mb' }),
+  (req: AuthedRequest, res) => {
+    const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    if (buf.length === 0) {
+      res.status(400).json({ error: 'Empty Hero Lab file upload' });
+      return;
+    }
+
+    const isGmOrAdmin =
+      Boolean(req.user?.isAdmin) || req.user?.role === 'gm';
+    const rawCat = typeof req.query.category === 'string' ? req.query.category : 'pc';
+    const category: 'pc' | 'npc' | 'mob' =
+      isGmOrAdmin && (rawCat === 'npc' || rawCat === 'mob') ? rawCat : 'pc';
+    const filename =
+      typeof req.query.filename === 'string' && req.query.filename.trim()
+        ? req.query.filename.trim()
+        : 'import.por';
+    const includeMinions = req.query.includeMinions !== 'false';
+    const rawCampaignId =
+      typeof req.query.campaignId === 'string' && req.query.campaignId.trim()
+        ? Number(req.query.campaignId)
+        : req.user?.campaignId ?? null;
+    const targetCampaignId =
+      rawCampaignId && Number.isFinite(rawCampaignId) && rawCampaignId > 0
+        ? rawCampaignId
+        : null;
+    if (targetCampaignId && !isUserActiveCampaignMember(req.user, targetCampaignId)) {
+      res.status(403).json({ error: 'Not a member of target campaign' });
+      return;
+    }
+
+    let parsedList;
+    try {
+      parsedList = parseHeroLabBuffer(buf, {
+        filename,
+        ownerId: req.user!.id,
+        category,
+        includeMinions,
+        savePortraits: true,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: `Could not parse Hero Lab file: ${err instanceof Error ? err.message : String(err)}`,
+      });
+      return;
+    }
+
+    if (parsedList.length === 0) {
+      res.status(400).json({
+        error: 'No Hero Lab character statblocks found in this file',
+      });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const createdCharacters = [];
+    let lastMasterId: number | null = null;
+
+    for (const item of parsedList) {
+      const charCat = item.isMinion ? 'npc' : category;
+      const name = String(item.data.name || 'Imported Hero');
+      const parentId: number | null = item.isMinion ? lastMasterId : null;
+      const ins = db
+        .prepare(
+          `INSERT INTO characters (owner_id, category, name, data_json, source_format, parent_character_id, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 'herolab', ?, ?, ?)`
+        )
+        .run(
+          req.user!.id,
+          charCat,
+          name,
+          JSON.stringify({ ...item.data, category: charCat }),
+          parentId,
+          now,
+          now
+        );
+      const newId: number = Number(ins.lastInsertRowid);
+      if (!item.isMinion) lastMasterId = newId;
+
+      if (targetCampaignId) {
+        db.prepare(
+          `INSERT OR IGNORE INTO campaign_characters (campaign_id, character_id, category, added_by, added_at)
+           VALUES (?, ?, ?, ?, ?)`
+        ).run(targetCampaignId, newId, charCat, req.user!.id, now);
+      }
+
+      const row = db
+        .prepare(
+          `SELECT id, owner_id, category, name, data_json, created_at, updated_at
+           FROM characters WHERE id = ?`
+        )
+        .get(newId) as {
+        id: number;
+        owner_id: number | null;
+        category: string;
+        name: string;
+        data_json: string;
+        created_at: string;
+        updated_at: string;
+      };
+      const serialized = serializeCharacterRow(row);
+      createdCharacters.push(serialized);
+      broadcastGlobalEvent({
+        type: 'character:changed',
+        action: 'upsert',
+        characterId: serialized.id,
+      });
+    }
+
+    res.status(201).json({
+      characters: createdCharacters,
+      importedCount: createdCharacters.length,
+    });
   }
 );
 
@@ -2336,6 +3144,10 @@ app.patch(
       res.status(404).json({ error: 'Character not found' });
       return;
     }
+    if (!canViewCharacter(req.user, existing.owner_id, existing.category, existing.id)) {
+      res.status(403).json({ error: 'Permission denied' });
+      return;
+    }
     if (
       !canModifyCharacter(
         req.user,
@@ -2355,6 +3167,9 @@ app.patch(
     const patch = req.body as Record<string, unknown>;
     const isGmOrAdmin =
       Boolean(req.user?.isAdmin) || req.user?.role === 'gm';
+    if (!isGmOrAdmin && 'gmOverrides' in patch) {
+      delete patch.gmOverrides;
+    }
 
     const nextCategory =
       isGmOrAdmin &&
@@ -2398,7 +3213,7 @@ app.patch(
       .get(id) as typeof existing;
 
     const character = serializeCharacterRow(updated);
-    broadcastGlobalEvent({ type: 'character:changed', action: 'upsert', character });
+    broadcastGlobalEvent({ type: 'character:changed', action: 'upsert', characterId: character.id });
     res.json({ character });
   }
 );
@@ -2418,6 +3233,10 @@ app.delete(
       res.status(404).json({ error: 'Character not found' });
       return;
     }
+    if (!canViewCharacter(req.user, existing.owner_id, existing.category, existing.id)) {
+      res.status(403).json({ error: 'Permission denied' });
+      return;
+    }
     if (
       !canModifyCharacter(
         req.user,
@@ -2427,6 +3246,26 @@ app.delete(
       )
     ) {
       res.status(403).json({ error: 'Permission denied' });
+      return;
+    }
+
+    const sceneIdParam = Number(req.query.sceneId);
+    const unlinkSceneId =
+      Number.isInteger(sceneIdParam) && sceneIdParam > 0 ? sceneIdParam : null;
+    if (existing.category === 'mob' && unlinkSceneId !== null) {
+      db.prepare(
+        'DELETE FROM scene_mobs WHERE scene_id = ? AND character_id = ?'
+      ).run(unlinkSceneId, id);
+      const remaining = db
+        .prepare(
+          'SELECT COUNT(*) AS cnt FROM scene_mobs WHERE character_id = ?'
+        )
+        .get(id) as { cnt: number };
+      if (remaining.cnt === 0) {
+        db.prepare('DELETE FROM characters WHERE id = ?').run(id);
+      }
+      broadcastGlobalEvent({ type: 'character:changed', action: 'delete', id });
+      res.json({ ok: true });
       return;
     }
 
@@ -2591,7 +3430,43 @@ app.post(
       return;
     }
 
-    const sender = (senderName ?? '').trim().slice(0, 80) || req.user!.displayName;
+    const isGmOrAdmin = Boolean(req.user!.isAdmin) || req.user!.role === 'gm';
+    const rawSender = (senderName ?? '').trim().slice(0, 80);
+    let sender = req.user!.displayName;
+    if (isGmOrAdmin && rawSender) {
+      sender = rawSender;
+    } else if (rawSender) {
+      const lowerRaw = rawSender.toLowerCase();
+      const allowedNames: string[] = [req.user!.displayName];
+      const ownedChars = db
+        .prepare('SELECT name FROM characters WHERE owner_id = ?')
+        .all(req.user!.id) as Array<{ name: string }>;
+      for (const c of ownedChars) {
+        if (c.name) allowedNames.push(c.name);
+      }
+      const activeScene = getAuthoritativeScene(campaignId);
+      if (activeScene) {
+        for (const t of activeScene.tokens) {
+          const controls =
+            t.ownerId === req.user!.id ||
+            (Array.isArray(t.controlledBy) && t.controlledBy.includes(req.user!.id));
+          if (controls && t.label) allowedNames.push(t.label);
+        }
+      }
+      const matchesAllowed = allowedNames.some((n) => {
+        const ln = n.trim().toLowerCase();
+        return (
+          ln.length > 0 &&
+          (lowerRaw === ln ||
+            lowerRaw.startsWith(`${ln} ·`) ||
+            lowerRaw.startsWith(`${ln} (`) ||
+            lowerRaw.startsWith(`${ln}:`))
+        );
+      });
+      if (matchesAllowed) {
+        sender = rawSender;
+      }
+    }
     const rollResult = evaluateDiceCommand(text);
     const createdAt = new Date().toISOString();
 
@@ -2621,7 +3496,7 @@ app.post(
 
 app.delete(
   '/api/chat',
-  requireCampaignMember,
+  requireGm,
   sensitiveLimiter,
   (req: AuthedRequest, res) => {
     const campaignId = req.user!.campaignId!;
@@ -2642,7 +3517,7 @@ app.delete(
 
 app.post(
   '/api/chat/archive',
-  requireCampaignMember,
+  requireGm,
   sensitiveLimiter,
   (req: AuthedRequest, res) => {
     const campaignId = req.user!.campaignId!;
@@ -3187,7 +4062,16 @@ function getOrCreateSystemFolder(campaignId: number, folderName: string): number
   return Number(info.lastInsertRowid);
 }
 
+const lastJournalSyncAt = new Map<number, number>();
+const JOURNAL_SYNC_TTL_MS = 15_000;
+
 function syncCampaignAssetsToJournal(campaignId: number): void {
+  const nowMs = Date.now();
+  const prevMs = lastJournalSyncAt.get(campaignId) ?? 0;
+  if (nowMs - prevMs < JOURNAL_SYNC_TTL_MS) {
+    return;
+  }
+  lastJournalSyncAt.set(campaignId, nowMs);
   // 1. Clean up any dangling linked_map_id or linked_automation_asset_id rows
   db.prepare(
     `DELETE FROM handouts
@@ -3612,30 +4496,28 @@ app.post(
 
     if (shouldTryDownload) {
       try {
-        const resp = await fetch(cleanUrl);
-        if (resp.ok) {
-          const contentType = resp.headers.get('content-type') ?? '';
-          const arrayBuf = await resp.arrayBuffer();
-          const buf = Buffer.from(arrayBuf);
-          sizeBytes = buf.length;
-          const fileMeta = classifyHandoutFile(finalName, contentType);
-          if (!explicitKind) {
-            finalKind = fileMeta.fileKind;
-          }
-          finalMime = fileMeta.mime;
+        const { buffer: buf, contentType } = await safeFetchExternal(cleanUrl, {
+          maxBytes: 50 * 1024 * 1024,
+          timeoutMs: 15_000,
+        });
+        sizeBytes = buf.length;
+        const fileMeta = classifyHandoutFile(finalName, contentType);
+        if (!explicitKind) {
+          finalKind = fileMeta.fileKind;
+        }
+        finalMime = fileMeta.mime;
 
-          if (
-            (finalKind === 'text' || finalKind === 'log') &&
-            buf.length <= 5 * 1024 * 1024
-          ) {
-            textContent = buf.toString('utf8');
-          } else {
-            const diskName = `handout-${Date.now()}-${Math.random()
-              .toString(36)
-              .slice(2, 8)}.${fileMeta.ext}`;
-            fs.writeFileSync(path.join(HANDOUTS_DIR, diskName), buf);
-            storagePath = diskName;
-          }
+        if (
+          (finalKind === 'text' || finalKind === 'log') &&
+          buf.length <= 5 * 1024 * 1024
+        ) {
+          textContent = buf.toString('utf8');
+        } else {
+          const diskName = `handout-${Date.now()}-${Math.random()
+            .toString(36)
+            .slice(2, 8)}.${fileMeta.ext}`;
+          fs.writeFileSync(path.join(HANDOUTS_DIR, diskName), buf);
+          storagePath = diskName;
         }
       } catch {
         // Fall back to external_url reference if download fails
@@ -3774,6 +4656,19 @@ app.get(
       return;
     }
 
+    const isGm = Boolean(req.user!.isAdmin) || req.user!.role === 'gm';
+    if (!isGm) {
+      const allRows = db
+        .prepare('SELECT id, parent_id, visible_to_players FROM handouts WHERE campaign_id = ?')
+        .all(campaignId) as unknown as HandoutRow[];
+      const byId = new Map<number, HandoutRow>();
+      for (const r of allRows) byId.set(r.id, r);
+      if (!isHandoutVisibleToPlayer(target.id, byId)) {
+        res.status(403).end();
+        return;
+      }
+    }
+
     let fullPath: string | null = null;
     let mime = target.mime || 'application/octet-stream';
     let inMemoryBlob: Buffer | null = null;
@@ -3799,7 +4694,11 @@ app.get(
         );
         if (assetRow.mime) mime = assetRow.mime;
       } else if (assetRow?.external_url) {
-        res.redirect(assetRow.external_url);
+        if (/^https?:\/\//i.test(assetRow.external_url.trim())) {
+          res.redirect(assetRow.external_url.trim());
+        } else {
+          res.status(400).end();
+        }
         return;
       }
     } else if (target.linked_avatar_file) {
@@ -3810,14 +4709,19 @@ app.get(
     } else if (target.linked_map_id) {
       const mapRow = db
         .prepare(
-          'SELECT blob, mime FROM maps WHERE id = ? AND campaign_id = ?'
+          'SELECT storage_path, blob, mime FROM maps WHERE id = ? AND campaign_id = ?'
         )
         .get(target.linked_map_id, campaignId) as
-        | { blob: Uint8Array; mime: string }
+        | { storage_path: string | null; blob: Uint8Array | null; mime: string }
         | undefined;
-      if (mapRow?.blob) {
-        inMemoryBlob = Buffer.from(mapRow.blob);
+      if (mapRow) {
         if (mapRow.mime) mime = mapRow.mime;
+        const diskPath = resolveBlobFilePath(mapRow.storage_path);
+        if (diskPath) {
+          fullPath = diskPath;
+        } else if (mapRow.blob && mapRow.blob.byteLength > 0) {
+          inMemoryBlob = Buffer.from(mapRow.blob);
+        }
       }
     }
 
@@ -3857,7 +4761,11 @@ app.get(
 
     if (!fullPath || !fs.existsSync(fullPath)) {
       if (target.external_url) {
-        res.redirect(target.external_url);
+        if (/^https?:\/\//i.test(target.external_url.trim())) {
+          res.redirect(target.external_url.trim());
+        } else {
+          res.status(400).end();
+        }
         return;
       }
       res.status(404).end();
@@ -3867,10 +4775,23 @@ app.get(
     const stat = fs.statSync(fullPath);
     const total = stat.size;
     const range = req.headers.range;
+    const isPdf = /^application\/pdf/i.test(mime);
+    const isSvg = /^image\/svg\+xml/i.test(mime);
+    const safeMime = /^(?:text\/html|application\/xhtml\+xml)/i.test(mime)
+      ? 'application/octet-stream'
+      : mime;
 
     res.setHeader('Accept-Ranges', 'bytes');
-    res.setHeader('Content-Type', mime);
+    res.setHeader('Content-Type', safeMime);
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (isSvg) {
+      res.setHeader(
+        'Content-Security-Policy',
+        "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+      );
+    } else if (!isPdf) {
+      res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    }
     res.setHeader('Cache-Control', 'private, max-age=3600');
 
     if (range) {
@@ -3880,6 +4801,7 @@ app.get(
       if (
         Number.isNaN(start) ||
         Number.isNaN(end) ||
+        start < 0 ||
         start >= total ||
         end >= total ||
         start > end
@@ -4000,12 +4922,17 @@ app.patch(
       typeof patch.textContent === 'string'
         ? Buffer.byteLength(patch.textContent, 'utf8')
         : existing.size_bytes;
-    const nextExternalUrl =
+    const rawNextExternalUrl =
       'externalUrl' in patch
         ? typeof patch.externalUrl === 'string'
           ? patch.externalUrl.trim() || null
           : null
         : existing.external_url;
+    if (rawNextExternalUrl && !/^https?:\/\//i.test(rawNextExternalUrl)) {
+      res.status(400).json({ error: 'externalUrl must start with http:// or https://' });
+      return;
+    }
+    const nextExternalUrl = rawNextExternalUrl;
     const nextSortOrder =
       typeof patch.sortOrder === 'number' && Number.isFinite(patch.sortOrder)
         ? patch.sortOrder
@@ -4177,12 +5104,17 @@ app.put(
           .json({ error: 'Replacement map must be a valid image or video' });
         return;
       }
+      const newMapStorage = writeBlobFile(
+        `map-${existing.linked_map_id}`,
+        check.mime,
+        body
+      );
       db.prepare(
-        'UPDATE maps SET blob = ?, mime = ? WHERE id = ? AND campaign_id = ?'
-      ).run(body, check.mime, existing.linked_map_id, campaignId);
+        'UPDATE maps SET storage_path = ?, size_bytes = ?, blob = zeroblob(0), mime = ? WHERE id = ? AND campaign_id = ?'
+      ).run(newMapStorage, body.length, check.mime, existing.linked_map_id, campaignId);
       db.prepare(
-        'UPDATE scenes SET map_blob = ?, map_mime = ?, updated_at = ? WHERE map_id = ? AND campaign_id = ?'
-      ).run(body, check.mime, now, existing.linked_map_id, campaignId);
+        'UPDATE scenes SET map_storage_path = ?, map_blob = NULL, map_mime = ?, updated_at = ? WHERE map_id = ? AND campaign_id = ?'
+      ).run(newMapStorage, check.mime, now, existing.linked_map_id, campaignId);
       markBlobUpdated(campaignId, 'map', req.user!.id);
     } else if (existing.linked_automation_asset_id) {
       const autoRow = db
@@ -4346,8 +5278,15 @@ app.post(
         );
         if (fs.existsSync(fp)) buf = fs.readFileSync(fp);
       } else if (autoRow?.external_url) {
-        const resp = await fetch(autoRow.external_url);
-        if (resp.ok) buf = Buffer.from(await resp.arrayBuffer());
+        try {
+          const fetched = await safeFetchExternal(autoRow.external_url, {
+            maxBytes: 250 * 1024 * 1024,
+            timeoutMs: 30_000,
+          });
+          buf = fetched.buffer;
+        } catch {
+          buf = null;
+        }
       }
     } else if (target.linked_avatar_file) {
       const fp = path.join(
@@ -4356,8 +5295,15 @@ app.post(
       );
       if (fs.existsSync(fp)) buf = fs.readFileSync(fp);
     } else if (target.external_url) {
-      const resp = await fetch(target.external_url);
-      if (resp.ok) buf = Buffer.from(await resp.arrayBuffer());
+      try {
+        const fetched = await safeFetchExternal(target.external_url, {
+          maxBytes: 250 * 1024 * 1024,
+          timeoutMs: 30_000,
+        });
+        buf = fetched.buffer;
+      } catch {
+        buf = null;
+      }
     }
 
     if (!buf) {
@@ -4377,12 +5323,22 @@ app.post(
 
     const cleanName = target.name.replace(/\.[^.]+$/, '') || target.name;
     const now = new Date().toISOString();
+    const mapStorage = writeBlobFile('map', check.mime, buf);
     const result = db
       .prepare(
-        `INSERT INTO maps (campaign_id, name, mime, blob, created_by, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`
+        `INSERT INTO maps (campaign_id, name, mime, blob, storage_path, size_bytes, created_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
       )
-      .run(campaignId, cleanName, check.mime, buf, req.user!.id, now);
+      .run(
+        campaignId,
+        cleanName,
+        check.mime,
+        Buffer.alloc(0),
+        mapStorage,
+        buf.length,
+        req.user!.id,
+        now
+      );
     const mapId = Number(result.lastInsertRowid);
 
     // Tag this entry as map-ready without removing its existing storage
@@ -4587,11 +5543,33 @@ app.post(
         }
         targetParentId = folderRow.id;
       }
+
+      // Build ancestor set of targetParentId to prevent folder cycles
+      const ancestorIds = new Set<number>();
+      if (targetParentId !== null) {
+        const parentLookup = new Map<number, number | null>();
+        const folderRows = db
+          .prepare(
+            `SELECT id, parent_id FROM handouts
+             WHERE campaign_id = ? AND node_type = 'folder'`
+          )
+          .all(campaignId) as Array<{ id: number; parent_id: number | null }>;
+        for (const f of folderRows) parentLookup.set(f.id, f.parent_id);
+        let cur: number | null = targetParentId;
+        let guard = 0;
+        while (cur !== null && guard < 100) {
+          ancestorIds.add(cur);
+          cur = parentLookup.get(cur) ?? null;
+          guard++;
+        }
+      }
+
       const updMove = db.prepare(
         `UPDATE handouts SET parent_id = ?, updated_at = ?
          WHERE id = ? AND campaign_id = ? AND (? IS NULL OR id != ?)`
       );
       for (const itemId of validIds) {
+        if (ancestorIds.has(itemId)) continue;
         updMove.run(
           targetParentId,
           now,
@@ -4830,27 +5808,25 @@ app.post(
 
     if (shouldTryDownload) {
       try {
-        const resp = await fetch(cleanUrl);
-        if (resp.ok) {
-          const contentType = resp.headers.get('content-type') ?? '';
-          const arrayBuf = await resp.arrayBuffer();
-          const buf = Buffer.from(arrayBuf);
-          sizeBytes = buf.length;
-          const fileMeta = classifyAutomationAsset(
-            classified.inferredName,
-            contentType
-          );
-          if (explicitKind !== 'sfx' && explicitKind !== 'vfx') {
-            finalKind = fileMeta.kind;
-          }
-          finalMime = fileMeta.mime;
-          const safeExt = fileMeta.ext.replace(/[^a-z0-9]/gi, '') || 'bin';
-          const diskName = `auto-asset-${Date.now()}-${Math.random()
-            .toString(36)
-            .slice(2, 8)}.${safeExt}`;
-          fs.writeFileSync(path.join(AUTOMATION_ASSETS_DIR, diskName), buf);
-          storagePath = diskName;
+        const { buffer: buf, contentType } = await safeFetchExternal(cleanUrl, {
+          maxBytes: 50 * 1024 * 1024,
+          timeoutMs: 15_000,
+        });
+        sizeBytes = buf.length;
+        const fileMeta = classifyAutomationAsset(
+          classified.inferredName,
+          contentType
+        );
+        if (explicitKind !== 'sfx' && explicitKind !== 'vfx') {
+          finalKind = fileMeta.kind;
         }
+        finalMime = fileMeta.mime;
+        const safeExt = fileMeta.ext.replace(/[^a-z0-9]/gi, '') || 'bin';
+        const diskName = `auto-asset-${Date.now()}-${Math.random()
+          .toString(36)
+          .slice(2, 8)}.${safeExt}`;
+        fs.writeFileSync(path.join(AUTOMATION_ASSETS_DIR, diskName), buf);
+        storagePath = diskName;
       } catch {
         // Fall back to external_url reference if download fails
       }
@@ -4920,11 +5896,21 @@ app.get(
     const stat = fs.statSync(fullPath);
     const total = stat.size;
     const mime = target.mime || 'application/octet-stream';
+    const isAssetSvg = /^image\/svg\+xml/i.test(mime);
+    const safeAssetMime = /^(?:text\/html|application\/xhtml\+xml)/i.test(mime)
+      ? 'application/octet-stream'
+      : mime;
     const range = req.headers.range;
 
     res.setHeader('Accept-Ranges', 'bytes');
-    res.setHeader('Content-Type', mime);
+    res.setHeader('Content-Type', safeAssetMime);
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader(
+      'Content-Security-Policy',
+      isAssetSvg
+        ? "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+        : "default-src 'none'; sandbox"
+    );
     res.setHeader('Cache-Control', 'private, max-age=3600');
 
     if (range) {
@@ -4934,6 +5920,7 @@ app.get(
       if (
         Number.isNaN(start) ||
         Number.isNaN(end) ||
+        start < 0 ||
         start >= total ||
         end >= total ||
         start > end
@@ -5056,6 +6043,9 @@ app.delete(
   }
 );
 
+// Localhost-only GM automation API (token-authenticated)
+registerGmApi(app);
+
 // Serve built frontend if available
 const distDir = path.resolve(process.cwd(), 'dist');
 if (fs.existsSync(path.join(distDir, 'index.html'))) {
@@ -5065,15 +6055,59 @@ if (fs.existsSync(path.join(distDir, 'index.html'))) {
   });
 }
 
+// Terminal JSON error middleware so uncaught errors never leak HTML stack traces
+app.use(
+  (
+    err: unknown,
+    _req: express.Request,
+    res: express.Response,
+    _next: express.NextFunction
+  ) => {
+    const status =
+      typeof (err as { status?: unknown })?.status === 'number'
+        ? (err as { status: number }).status
+        : typeof (err as { statusCode?: unknown })?.statusCode === 'number'
+        ? (err as { statusCode: number }).statusCode
+        : 500;
+    if (status >= 500) {
+      console.error('[Arena VTT] Unhandled route error:', err);
+    }
+    if (res.headersSent) return;
+    res.status(status).json({
+      error:
+        status === 400
+          ? 'Invalid request payload'
+          : status === 413
+          ? 'Payload too large'
+          : 'Internal server error',
+    });
+  }
+);
+
 attachRealtimeServer(server);
 
-process.on('SIGINT', () => {
-  flushAuthoritativeStateNow();
-  process.exit(0);
-});
+let shuttingDown = false;
+function gracefulShutdown(signal: string): void {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[Arena VTT] Received ${signal}, flushing state and checkpointing SQLite...`);
+  try {
+    flushAuthoritativeStateNow();
+  } catch (err) {
+    console.warn('[Arena VTT] Error flushing authoritative state:', err);
+  }
+  closeMainDb();
+  closePf1eDb();
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 2000).unref();
+}
 
-server.listen(PORT, '0.0.0.0', () => {
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+
+const HOST = process.env.HOST?.trim() || '0.0.0.0';
+server.listen(PORT, HOST, () => {
   console.log(
-    `Arena VTT Authoritative SQLite + WebSocket server listening on http://0.0.0.0:${PORT}`
+    `Arena VTT Authoritative SQLite + WebSocket server listening on http://${HOST}:${PORT}`
   );
 });

@@ -24,6 +24,17 @@ export interface AuthedRequest extends Request {
 const SESSION_COOKIE = 'vtt_session';
 const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 30; // 30 days
 
+// Periodically purge expired sessions so the sessions table stays compact
+setInterval(() => {
+  try {
+    db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(
+      new Date().toISOString()
+    );
+  } catch {
+    // ignore cleanup errors
+  }
+}, 1000 * 60 * 60).unref();
+
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
   const derived = crypto.scryptSync(password, salt, 64).toString('hex');
@@ -49,7 +60,13 @@ export function parseCookies(
     if (eq === -1) continue;
     const key = part.slice(0, eq).trim();
     const val = part.slice(eq + 1).trim();
-    if (key) out[key] = decodeURIComponent(val);
+    if (key) {
+      try {
+        out[key] = decodeURIComponent(val);
+      } catch {
+        out[key] = val;
+      }
+    }
   }
   return out;
 }
@@ -63,9 +80,14 @@ export function createSession(userId: number, res: Response): string {
     'INSERT INTO sessions (token, user_id, campaign_id, expires_at, created_at) VALUES (?, ?, NULL, ?, ?)'
   ).run(token, userId, expires.toISOString(), now.toISOString());
 
+  const isSecure =
+    Boolean(res.req?.secure) ||
+    res.req?.headers['x-forwarded-proto'] === 'https';
+
   res.cookie(SESSION_COOKIE, token, {
     httpOnly: true,
     sameSite: 'lax',
+    secure: isSecure,
     path: '/',
     maxAge: SESSION_TTL_MS,
   });

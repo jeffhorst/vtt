@@ -13,6 +13,7 @@ export interface CodexController {
   win: FloatingWindowInstance;
   refresh: (scrollToPath?: string, invalidateCache?: boolean) => Promise<void>;
   openRule: (idOrSlug: number | string) => Promise<void>;
+  openSearch: (query: string) => Promise<void>;
   onArchiveCreated: (ruleId: number, nodePath: string) => Promise<void>;
 }
 
@@ -101,11 +102,43 @@ function makeHeadingsCollapsible(root: HTMLElement): void {
   processContainer(root);
 }
 
+const SAFE_URL_RE =
+  /^(?:\/|#|https?:\/\/|mailto:|data:image\/(?:png|jpe?g|gif|webp);base64,)/i;
+
+const BLOCKED_TAGS_SELECTOR =
+  'script, style, iframe, object, embed, form, input, button, textarea, select, svg, math, base, meta, link, template, noscript';
+
 export function populateSanitizedHtml(target: HTMLElement, rawHtml: string): void {
   const doc = new DOMParser().parseFromString(rawHtml, 'text/html');
-  doc
-    .querySelectorAll('script, style, iframe, object, embed, form')
-    .forEach((el) => el.remove());
+  doc.querySelectorAll(BLOCKED_TAGS_SELECTOR).forEach((el) => el.remove());
+
+  const elements = doc.body.querySelectorAll('*');
+  for (const el of elements) {
+    for (const attr of Array.from(el.attributes)) {
+      const name = attr.name.toLowerCase();
+      const val = attr.value.trim();
+      if (
+        name.startsWith('on') ||
+        name === 'srcdoc' ||
+        name === 'formaction' ||
+        name === 'xmlns'
+      ) {
+        el.removeAttribute(attr.name);
+        continue;
+      }
+      if (name === 'href' || name === 'src' || name === 'xlink:href' || name === 'action') {
+        // Strip ASCII control chars / whitespace that browsers ignore in protocol parsing
+        const normalized = val.replace(/[\u0000-\u0020]+/g, '');
+        if (normalized && !SAFE_URL_RE.test(normalized)) {
+          el.removeAttribute(attr.name);
+        }
+      }
+    }
+    if (el.tagName === 'A' && el.getAttribute('target') === '_blank') {
+      el.setAttribute('rel', 'noopener noreferrer');
+    }
+  }
+
   target.replaceChildren(...Array.from(doc.body.childNodes));
   makeHeadingsCollapsible(target);
 }
@@ -444,7 +477,11 @@ export function createCodexWindow(callbacks: {
             if (callbacks.onImportBestiary) {
               await callbacks.onImportBestiary(rule, cat);
             } else {
-              await api.importBestiaryCharacter(rule.id, cat);
+              await api.importBestiaryCharacter(
+                rule.id,
+                cat,
+                cat === 'mob' ? runtime.activeSceneId : undefined
+              );
             }
             btn.textContent = 'Added ✓';
             setTimeout(() => {
@@ -1056,6 +1093,11 @@ export function createCodexWindow(callbacks: {
     openRule: async (idOrSlug: number | string) => {
       win.setOpen(true);
       await openRuleByIdOrSlug(idOrSlug);
+    },
+    openSearch: async (query: string) => {
+      win.setOpen(true);
+      searchInput.value = query.trim();
+      await refresh();
     },
     onArchiveCreated: async (ruleId: number, nodePath: string) => {
       expandedPaths.add('archive');

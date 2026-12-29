@@ -4,6 +4,11 @@ import type {
   FloatingWindowOptions,
   FloatingWindowState,
 } from '../types';
+import {
+  computeCollapsedWindowPosition,
+  computeDynamicExpandDirection,
+  computeExpandedWindowPosition,
+} from './floatingWindowExpand';
 
 let nextFloatingZ = 30;
 
@@ -24,6 +29,7 @@ interface DragState {
   startY: number;
   origX: number;
   origY: number;
+  didDrag: boolean;
 }
 
 interface RotateState {
@@ -56,10 +62,15 @@ export function createFloatingWindow({
   rotatable = true,
   collapsible = true,
   closable = false,
+  pinnable = true,
   defaultCollapsed = true,
+  defaultPinned = false,
   storageKey,
   onClose,
+  onPinChange,
+  onMove,
   resizable = true,
+  dynamicExpand = false,
 }: FloatingWindowOptions = {}): FloatingWindowInstance {
   const lsKey = storageKey ? `vtt-win:${storageKey}` : null;
   let saved: Partial<FloatingWindowState> | null = null;
@@ -94,11 +105,14 @@ export function createFloatingWindow({
       typeof saved?.collapsed === 'boolean'
         ? saved.collapsed
         : defaultCollapsed,
+    pinned:
+      typeof saved?.pinned === 'boolean' ? saved.pinned : defaultPinned,
     activeTab:
       saved?.activeTab && tabs.includes(saved.activeTab)
         ? saved.activeTab
         : tabs[0] ?? null,
     open: typeof saved?.open === 'boolean' ? saved.open : true,
+    expandDirection: saved?.expandDirection === 'up' ? 'up' : 'down',
   };
 
   function persistState(): void {
@@ -112,6 +126,8 @@ export function createFloatingWindow({
 
   const win = document.createElement('section');
   win.className = 'floating-win';
+  win.setAttribute('role', 'dialog');
+  win.setAttribute('aria-label', title);
   win.style.zIndex = String(getNextFloatingZ());
 
   const header = document.createElement('div');
@@ -124,24 +140,35 @@ export function createFloatingWindow({
   const actions = document.createElement('div');
   actions.className = 'floating-win-actions';
 
+  const pinBtn = document.createElement('button');
+  pinBtn.type = 'button';
+  pinBtn.className = 'floating-win-btn floating-win-pin-btn';
+  pinBtn.title = 'Pin location (prevent moving or closing)';
+  pinBtn.setAttribute('aria-label', 'Pin window');
+  pinBtn.textContent = '📌';
+
   const rotateBtn = document.createElement('button');
   rotateBtn.type = 'button';
   rotateBtn.className = 'floating-win-btn';
   rotateBtn.title = 'Tap: +90° | Double-tap: 0° | Drag: Rotate';
+  rotateBtn.setAttribute('aria-label', 'Rotate window');
   rotateBtn.textContent = '↻';
 
   const collapseBtn = document.createElement('button');
   collapseBtn.type = 'button';
   collapseBtn.className = 'floating-win-btn';
   collapseBtn.title = 'Collapse / Expand';
+  collapseBtn.setAttribute('aria-label', 'Collapse or expand window');
   collapseBtn.textContent = '▲';
 
   const closeBtn = document.createElement('button');
   closeBtn.type = 'button';
   closeBtn.className = 'floating-win-btn';
   closeBtn.title = 'Close';
+  closeBtn.setAttribute('aria-label', 'Close window');
   closeBtn.textContent = '✕';
 
+  if (pinnable) actions.append(pinBtn);
   if (rotatable) actions.append(rotateBtn);
   if (collapsible) actions.append(collapseBtn);
   if (closable) actions.append(closeBtn);
@@ -157,10 +184,12 @@ export function createFloatingWindow({
   if (tabs.length > 0) {
     const tabBar = document.createElement('div');
     tabBar.className = 'floating-win-tabs';
+    tabBar.setAttribute('role', 'tablist');
     for (const tabName of tabs) {
       const tabBtn = document.createElement('button');
       tabBtn.type = 'button';
       tabBtn.className = 'floating-win-tab';
+      tabBtn.setAttribute('role', 'tab');
       tabBtn.textContent = tabName;
       tabBtn.addEventListener('click', () => {
         state.activeTab = tabName;
@@ -171,6 +200,7 @@ export function createFloatingWindow({
       tabBar.appendChild(tabBtn);
 
       const pane = document.createElement('div');
+      pane.setAttribute('role', 'tabpanel');
       pane.textContent = tabName;
       tabPanes[tabName] = pane;
       body.appendChild(pane);
@@ -180,8 +210,10 @@ export function createFloatingWindow({
 
   function renderTabs(): void {
     for (const [name, btn] of tabButtons) {
-      btn.classList.toggle('active', name === state.activeTab);
-      tabPanes[name].style.display = name === state.activeTab ? 'block' : 'none';
+      const active = name === state.activeTab;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', String(active));
+      tabPanes[name].style.display = active ? 'block' : 'none';
     }
   }
 
@@ -200,7 +232,27 @@ export function createFloatingWindow({
     }
   }
 
+  function measureHeaderHeight(): number {
+    return header.offsetHeight || win.offsetHeight || 40;
+  }
+
+  function measureWindowWidth(): number {
+    return typeof state.w === 'number' ? state.w : win.offsetWidth || 340;
+  }
+
   function render(): void {
+    if (dynamicExpand && state.collapsed) {
+      state.expandDirection = computeDynamicExpandDirection({
+        x: state.x,
+        y: state.y,
+        width: measureWindowWidth(),
+        headerHeight: measureHeaderHeight(),
+        rotationDeg: state.rotation,
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
+      });
+    }
+    const expandUp = dynamicExpand && state.expandDirection === 'up';
     win.style.left = `${state.x}px`;
     win.style.top = `${state.y}px`;
     win.style.width = state.w === 'auto' ? 'auto' : `${state.w}px`;
@@ -208,10 +260,23 @@ export function createFloatingWindow({
       state.collapsed || state.h === 'auto' ? 'auto' : `${state.h}px`;
     win.style.transform = state.rotation ? `rotate(${state.rotation}deg)` : '';
     win.classList.toggle('collapsed', state.collapsed);
-    collapseBtn.textContent = state.collapsed ? '▼' : '▲';
+    win.classList.toggle('expand-up', expandUp);
+    win.classList.toggle('pinned', state.pinned);
+    pinBtn.classList.toggle('active', state.pinned);
+    pinBtn.title = state.pinned
+      ? 'Unpin (allow moving and closing)'
+      : 'Pin location (prevent moving or closing)';
+    closeBtn.disabled = state.pinned;
+    rotateBtn.disabled = state.pinned;
+    if (expandUp) {
+      collapseBtn.textContent = state.collapsed ? '▲' : '▼';
+    } else {
+      collapseBtn.textContent = state.collapsed ? '▼' : '▲';
+    }
   }
 
-  function setOpen(open: boolean): void {
+  function setOpen(open: boolean, force = false): void {
+    if (!open && state.pinned && !force) return;
     state.open = open;
     win.style.display = open ? 'flex' : 'none';
     if (open) {
@@ -219,6 +284,19 @@ export function createFloatingWindow({
     }
     persistState();
   }
+
+  function setPinned(pinned: boolean): void {
+    if (state.pinned === pinned) return;
+    state.pinned = pinned;
+    render();
+    persistState();
+    onPinChange?.(pinned);
+  }
+
+  pinBtn.addEventListener('click', (e: MouseEvent) => {
+    e.stopPropagation();
+    setPinned(!state.pinned);
+  });
 
   win.addEventListener(
     'pointerdown',
@@ -233,38 +311,47 @@ export function createFloatingWindow({
   // Move
   let dragState: DragState | null = null;
   header.addEventListener('pointerdown', (e: PointerEvent) => {
+    if (state.pinned) return;
     const target = e.target as HTMLElement | null;
-    if (target?.closest('button')) return;
-    header.setPointerCapture(e.pointerId);
+    if (target?.closest('button, input, select, textarea, label')) return;
+    try {
+      header.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore capture errors on touch devices
+    }
     dragState = {
       startX: e.clientX,
       startY: e.clientY,
       origX: state.x,
       origY: state.y,
+      didDrag: false,
     };
   });
   header.addEventListener('pointermove', (e: PointerEvent) => {
     if (!dragState) return;
+    const dx = e.clientX - dragState.startX;
+    const dy = e.clientY - dragState.startY;
+    if (!dragState.didDrag && Math.hypot(dx, dy) > 3) {
+      dragState.didDrag = true;
+    }
     state.x = Math.max(
       8,
-      Math.min(
-        window.innerWidth - 120,
-        dragState.origX + (e.clientX - dragState.startX)
-      )
+      Math.min(window.innerWidth - 120, dragState.origX + dx)
     );
     state.y = Math.max(
       8,
-      Math.min(
-        window.innerHeight - 48,
-        dragState.origY + (e.clientY - dragState.startY)
-      )
+      Math.min(window.innerHeight - 48, dragState.origY + dy)
     );
     render();
   });
   const endMove = () => {
     if (dragState) {
+      const moved = dragState.didDrag;
       dragState = null;
       persistState();
+      if (moved) {
+        onMove?.(state.x, state.y);
+      }
     }
   };
   header.addEventListener('pointerup', endMove);
@@ -276,6 +363,7 @@ export function createFloatingWindow({
   let rotateClickTimer: ReturnType<typeof setTimeout> | undefined;
 
   rotateBtn.addEventListener('pointerdown', (e: PointerEvent) => {
+    if (state.pinned) return;
     e.stopPropagation();
     const rect = win.getBoundingClientRect();
     rotateBtn.setPointerCapture(e.pointerId);
@@ -347,7 +435,52 @@ export function createFloatingWindow({
   // Collapse to header
   collapseBtn.addEventListener('click', (e: MouseEvent) => {
     e.stopPropagation();
-    state.collapsed = !state.collapsed;
+    if (dynamicExpand) {
+      const headerH = measureHeaderHeight();
+      if (state.collapsed) {
+        let expandedH: number;
+        if (typeof state.h === 'number') {
+          expandedH = state.h;
+        } else {
+          win.classList.remove('collapsed');
+          win.style.height = 'auto';
+          expandedH = win.offsetHeight || headerH;
+          win.classList.add('collapsed');
+        }
+        const next = computeExpandedWindowPosition({
+          x: state.x,
+          y: state.y,
+          width: measureWindowWidth(),
+          headerHeight: headerH,
+          expandedHeight: expandedH,
+          rotationDeg: state.rotation,
+          viewportWidth: window.innerWidth,
+          viewportHeight: window.innerHeight,
+        });
+        state.x = next.x;
+        state.y = next.y;
+        state.expandDirection = next.direction;
+        state.collapsed = false;
+      } else {
+        const currentH =
+          win.offsetHeight || (typeof state.h === 'number' ? state.h : headerH);
+        const next = computeCollapsedWindowPosition({
+          x: state.x,
+          y: state.y,
+          headerHeight: headerH,
+          expandedHeight: currentH,
+          rotationDeg: state.rotation,
+          direction: state.expandDirection === 'up' ? 'up' : 'down',
+          viewportWidth: window.innerWidth,
+          viewportHeight: window.innerHeight,
+        });
+        state.x = next.x;
+        state.y = next.y;
+        state.collapsed = true;
+      }
+    } else {
+      state.collapsed = !state.collapsed;
+    }
     render();
     persistState();
   });
@@ -355,6 +488,7 @@ export function createFloatingWindow({
   // Close window
   closeBtn.addEventListener('click', (e: MouseEvent) => {
     e.stopPropagation();
+    if (state.pinned) return;
     setOpen(false);
     onClose?.();
   });
@@ -366,6 +500,7 @@ export function createFloatingWindow({
     .forEach((handle) => {
       const corner = handle.dataset.corner ?? '';
       handle.addEventListener('pointerdown', (e: PointerEvent) => {
+        if (state.pinned) return;
         e.stopPropagation();
         handle.setPointerCapture(e.pointerId);
         resizeState = {
@@ -459,7 +594,7 @@ export function createFloatingWindow({
 
   render();
   document.body.appendChild(win);
-  return { win, body, tabPanes, state, render, setOpen, setTabVisible };
+  return { win, body, tabPanes, state, render, setOpen, setPinned, setTabVisible };
 }
 
 export function createAccordionSection(
@@ -519,7 +654,7 @@ export function createAccordionSection(
 
   headerEl.addEventListener('click', (e) => {
     const target = e.target as HTMLElement | null;
-    if (target?.closest('button')) return;
+    if (target?.closest('button, input, select, textarea, label')) return;
     toggleAccordion();
   });
   headerEl.addEventListener('keydown', (e) => {

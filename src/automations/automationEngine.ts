@@ -1,5 +1,9 @@
 import { api } from '../api';
 import { distToSegment, resolveLightPosition } from '../geometry';
+import {
+  restartMapObjectVideo,
+  syncMapObjectsToServer,
+} from '../mapObjects';
 import { calculateCharacterStats, formatSigned } from '../pf1e/calc';
 import { scheduleSave } from '../persistence';
 import {
@@ -21,6 +25,7 @@ import {
   isPcToken,
   lighting,
   lights,
+  mapObjects,
   paintObjects,
   rulesConfig,
   runtime,
@@ -48,6 +53,7 @@ import { createFloatingWindow } from '../ui/floatingWindow';
 
 interface AutomationEngineCallbacks {
   onAutomationsChanged?: () => void;
+  onObjectsChanged?: () => void;
   onOpenCodex?: (query: string) => Promise<void>;
   onRefreshChat?: () => Promise<void>;
   onArchivedHandout?: (archive: {
@@ -72,7 +78,9 @@ export function feetToWorldPx(feet: number): number {
 }
 
 export function syncAutomationsToServer(): void {
-  sendSyncAction({ action: 'automations:sync', automations });
+  if (runtime.currentUser?.role === 'gm' || runtime.currentUser?.isAdmin) {
+    sendSyncAction({ action: 'automations:sync', automations });
+  }
   engineCallbacks.onAutomationsChanged?.();
   draw();
 }
@@ -312,6 +320,46 @@ export function toggleAutomationRevealedToPlayers(
   return !currentlyRevealed;
 }
 
+const testFireHideTimers = new Map<number, ReturnType<typeof setTimeout>>();
+
+export function isAutomationOverlayTemporarilyHidden(autoId: number): boolean {
+  if (runtime.testFiringAutomationIds.has(autoId)) return true;
+  return activeVfx.some((v) => v.automationId === autoId && !v.persistent);
+}
+
+export function beginAutomationTestFireHide(
+  auto: SceneAutomation,
+  effectsSubset?: AutomationEffect[]
+): void {
+  const prev = testFireHideTimers.get(auto.id);
+  if (prev) {
+    clearTimeout(prev);
+    testFireHideTimers.delete(auto.id);
+  }
+  runtime.testFiringAutomationIds.add(auto.id);
+  draw();
+
+  const list = effectsSubset ?? [...auto.effects, ...(auto.failEffects ?? [])];
+  let maxDelayMs = 0;
+  let hasTimedVfx = false;
+  for (const eff of list) {
+    const d = Math.max(0, eff.delayMs ?? 0);
+    if (eff.kind === 'vfx' && !eff.persistent) {
+      hasTimedVfx = true;
+      if (d > maxDelayMs) maxDelayMs = d;
+    }
+  }
+  // Once any delayed VFX has spawned, activeVfx keeps the overlay hidden until
+  // the exact frame the VFX finishes; for non-VFX/persistent effects, hide briefly.
+  const holdMs = hasTimedVfx ? maxDelayMs + 150 : 1800;
+  const timer = setTimeout(() => {
+    testFireHideTimers.delete(auto.id);
+    runtime.testFiringAutomationIds.delete(auto.id);
+    draw();
+  }, holdMs);
+  testFireHideTimers.set(auto.id, timer);
+}
+
 export function isAutomationVisibleOnCanvas(auto: SceneAutomation): boolean {
   if (isEffectiveGmMapView()) return true;
   return isAutomationRevealedToPlayers(auto);
@@ -523,6 +571,15 @@ const vfxMediaCache = new Map<
   HTMLImageElement | HTMLVideoElement
 >();
 
+function isExternalMediaUrl(url: string): boolean {
+  if (!/^https?:\/\//i.test(url)) return false;
+  try {
+    return new URL(url).origin !== window.location.origin;
+  } catch {
+    return false;
+  }
+}
+
 function getOrLoadVfxMedia(
   url: string
 ): HTMLImageElement | HTMLVideoElement | null {
@@ -541,28 +598,41 @@ function getOrLoadVfxMedia(
     lower.endsWith('.ogv') ||
     Boolean(matchedAsset?.mime?.toLowerCase().startsWith('video/'));
 
+  const external = isExternalMediaUrl(clean);
+
   if (isVideo) {
     const vid = document.createElement('video');
-    vid.crossOrigin = 'anonymous';
+    if (external) vid.crossOrigin = 'anonymous';
     vid.muted = true;
     vid.loop = true;
     vid.playsInline = true;
     vid.autoplay = true;
+    vid.preload = 'auto';
     vid.src = clean;
-    vid.onloadeddata = () => {
+    vid.addEventListener('loadeddata', () => {
       void vid.play().catch(() => {});
       draw();
-    };
+    });
     vfxMediaCache.set(clean, vid);
     return vid;
   }
 
   const img = new Image();
-  img.crossOrigin = 'anonymous';
+  if (external) img.crossOrigin = 'anonymous';
   img.onload = () => draw();
   img.src = clean;
   vfxMediaCache.set(clean, img);
   return img;
+}
+
+export function preloadAutomationVfxMedia(): void {
+  for (const auto of automations) {
+    for (const eff of [...auto.effects, ...(auto.failEffects ?? [])]) {
+      if (eff.kind === 'vfx' && eff.mediaUrl?.trim()) {
+        getOrLoadVfxMedia(eff.mediaUrl);
+      }
+    }
+  }
 }
 
 export function spawnAutomationVfx(params: {
@@ -597,15 +667,20 @@ export function spawnAutomationVfx(params: {
     }
   }
 
+  let pendingVideoMedia: HTMLVideoElement | null = null;
   if (params.mediaUrl?.trim()) {
     const media = getOrLoadVfxMedia(params.mediaUrl);
     if (media && media instanceof HTMLVideoElement) {
-      try {
-        media.currentTime = 0;
-      } catch {
-        // ignore seek errors before metadata loads
+      if (media.readyState >= 2) {
+        try {
+          media.currentTime = 0;
+        } catch {
+          // ignore seek errors before metadata loads
+        }
+        void media.play().catch(() => {});
+      } else {
+        pendingVideoMedia = media;
       }
-      void media.play().catch(() => {});
     }
   }
 
@@ -628,6 +703,23 @@ export function spawnAutomationVfx(params: {
     rectW: params.rectW,
     rectH: params.rectH,
   };
+  if (pendingVideoMedia) {
+    const vid = pendingVideoMedia;
+    vid.addEventListener(
+      'loadeddata',
+      () => {
+        inst.startTime = performance.now();
+        try {
+          vid.currentTime = 0;
+        } catch {
+          // ignore
+        }
+        void vid.play().catch(() => {});
+        draw();
+      },
+      { once: true }
+    );
+  }
   activeVfx.push(inst);
   draw();
 }
@@ -694,12 +786,20 @@ export function renderActiveVfxToCtx(
     }
 
     const elapsed = now - v.startTime;
-    if (!v.persistent && elapsed >= v.durationMs) {
+    const waitingForVideo =
+      Boolean(v.mediaUrl?.trim()) &&
+      (() => {
+        const m = vfxMediaCache.get(v.mediaUrl!.trim());
+        return m instanceof HTMLVideoElement && m.readyState < 2 && elapsed < 10000;
+      })();
+    if (!v.persistent && !waitingForVideo && elapsed >= v.durationMs) {
       activeVfx.splice(i, 1);
       continue;
     }
 
-    const t = v.persistent
+    const t = waitingForVideo
+      ? 0
+      : v.persistent
       ? ((elapsed % v.durationMs) / v.durationMs)
       : Math.min(1, elapsed / v.durationMs);
     const fade = v.persistent ? 0.85 : Math.sin(Math.min(1, t) * Math.PI);
@@ -710,12 +810,24 @@ export function renderActiveVfxToCtx(
     if (v.mediaUrl && (v.preset === 'custom-media' || v.mediaUrl.trim())) {
       const media = getOrLoadVfxMedia(v.mediaUrl);
       if (media) {
-        targetCtx.globalAlpha = v.persistent ? 0.92 : Math.max(0, 1 - t * 0.4);
-        targetCtx.translate(v.x, v.y);
-        if (v.angleRad) targetCtx.rotate(v.angleRad);
-        const drawW = v.rectW ?? r * 2;
-        const drawH = v.rectH ?? r * 2;
-        targetCtx.drawImage(media, -drawW / 2, -drawH / 2, drawW, drawH);
+        if (media instanceof HTMLVideoElement) {
+          if (media.readyState >= 2) {
+            if (media.paused) void media.play().catch(() => {});
+            targetCtx.globalAlpha = v.persistent ? 0.92 : Math.max(0, 1 - t * 0.4);
+            targetCtx.translate(v.x, v.y);
+            if (v.angleRad) targetCtx.rotate(v.angleRad);
+            const drawW = v.rectW ?? r * 2;
+            const drawH = v.rectH ?? r * 2;
+            targetCtx.drawImage(media, -drawW / 2, -drawH / 2, drawW, drawH);
+          }
+        } else if (media.complete && media.naturalWidth > 0) {
+          targetCtx.globalAlpha = v.persistent ? 0.92 : Math.max(0, 1 - t * 0.4);
+          targetCtx.translate(v.x, v.y);
+          if (v.angleRad) targetCtx.rotate(v.angleRad);
+          const drawW = v.rectW ?? r * 2;
+          const drawH = v.rectH ?? r * 2;
+          targetCtx.drawImage(media, -drawW / 2, -drawH / 2, drawW, drawH);
+        }
       }
       targetCtx.restore();
       needsNextFrame = true;
@@ -1198,18 +1310,24 @@ export function openInteractiveCheckPrompt(params: {
 
   rollBtn.addEventListener('click', async () => {
     rollBtn.disabled = true;
-    const d20 = Math.floor(Math.random() * 20) + 1;
-    const total = d20 + bonus;
-    const passed = total >= params.check.dc;
     const modExpr =
       bonus === 0 ? '' : bonus > 0 ? ` + ${bonus}` : ` - ${Math.abs(bonus)}`;
 
-    await api
-      .sendChat(
+    let total: number | null = null;
+    try {
+      const chatResp = await api.sendChat(
         `/roll 1d20${modExpr}`,
         `${params.tokenLabel} (${checkLabel})`
-      )
-      .catch(() => {});
+      );
+      const m = chatResp?.message?.rollResult?.match(/->\s*(-?\d+)\s*$/);
+      if (m) total = Number(m[1]);
+    } catch {
+      // fall back to local roll if chat endpoint failed
+    }
+    if (total === null || !Number.isFinite(total)) {
+      total = Math.floor(Math.random() * 20) + 1 + bonus;
+    }
+    const passed = total >= params.check.dc;
     void engineCallbacks.onRefreshChat?.();
 
     win.win.remove();
@@ -1514,6 +1632,42 @@ export function executeAutomationEffects(
               });
             }
             draw();
+          } else if (objType === 'map-object') {
+            let targets =
+              eff.targetObjectId !== null && eff.targetObjectId !== undefined
+                ? mapObjects.filter((o) => o.id === eff.targetObjectId)
+                : [];
+            if (targets.length === 0 && (eff.targetObjectId === null || eff.targetObjectId === undefined)) {
+              // Fall back to nearest map object within range of the automation zone
+              let nearest = null as (typeof mapObjects)[number] | null;
+              let bestDist = Math.max(grid.size * 1.5, defaultRadiusPx * 1.5);
+              for (const o of mapObjects) {
+                const d = Math.hypot(o.x - origin.x, o.y - origin.y);
+                if (d <= bestDist) {
+                  bestDist = d;
+                  nearest = o;
+                }
+              }
+              if (nearest) targets = [nearest];
+            }
+            if (targets.length > 0) {
+              for (const obj of targets) {
+                const nextHidden =
+                  act === 'reveal'
+                    ? false
+                    : act === 'hide'
+                    ? true
+                    : !obj.hidden;
+                const wasHidden = Boolean(obj.hidden);
+                obj.hidden = nextHidden;
+                if (wasHidden && !nextHidden && obj.mediaKind === 'video') {
+                  restartMapObjectVideo(obj.assetUrl);
+                }
+              }
+              syncMapObjectsToServer();
+              engineCallbacks.onObjectsChanged?.();
+              draw();
+            }
           }
           break;
         }
@@ -1807,11 +1961,10 @@ export function triggerAutomationNow(
       return;
     }
 
-    const d20 = Math.floor(Math.random() * 20) + 1;
-    const total = d20 + bonus;
-    const passed = total >= chk.dc;
-
     if (chk.rollMode === 'secret-gm') {
+      const d20 = Math.floor(Math.random() * 20) + 1;
+      const total = d20 + bonus;
+      const passed = total >= chk.dc;
       if (runtime.currentUser?.role === 'gm') {
         showGmSecretToast(
           `Secret ${checkLabel} (${tokenLabel}): ${d20}${formatSigned(bonus)} = ${total} vs DC ${chk.dc} — ${passed ? 'SUCCESS' : 'FAIL'}`
@@ -1821,14 +1974,33 @@ export function triggerAutomationNow(
       return;
     }
 
-    // public-auto
+    // public-auto: use the server-rolled chat result so chat and trap outcome always match
     const modExpr =
       bonus === 0 ? '' : bonus > 0 ? ` + ${bonus}` : ` - ${Math.abs(bonus)}`;
     void api
       .sendChat(`/roll 1d20${modExpr}`, `${tokenLabel} (${checkLabel})`)
-      .then(() => engineCallbacks.onRefreshChat?.())
-      .catch(() => {});
-    resolveAutomationCheckOutcome(auto, triggeringToken, passed, total);
+      .then((chatResp) => {
+        void engineCallbacks.onRefreshChat?.();
+        const m = chatResp?.message?.rollResult?.match(/->\s*(-?\d+)\s*$/);
+        const total = m
+          ? Number(m[1])
+          : Math.floor(Math.random() * 20) + 1 + bonus;
+        resolveAutomationCheckOutcome(
+          auto,
+          triggeringToken,
+          total >= chk.dc,
+          total
+        );
+      })
+      .catch(() => {
+        const total = Math.floor(Math.random() * 20) + 1 + bonus;
+        resolveAutomationCheckOutcome(
+          auto,
+          triggeringToken,
+          total >= chk.dc,
+          total
+        );
+      });
     return;
   }
 

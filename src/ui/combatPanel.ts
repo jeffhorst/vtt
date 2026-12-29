@@ -2,12 +2,22 @@ import { api } from '../api';
 import { evaluateCombatTurnAutomations } from '../automations/automationEngine';
 import { calculateCharacterStats } from '../pf1e/calc';
 import { draw } from '../renderer';
-import { camera, getTokenRadius, grid, runtime, tokens } from '../state';
+import {
+  camera,
+  combatState,
+  getTokenRadius,
+  grid,
+  runtime,
+  spellTemplates,
+  tokens,
+} from '../state';
+import { sendSyncAction } from '../sync';
 import type { ChatMessage, Pf1eCharacter, Token } from '../types';
 import { getOpenCharacter } from './characterSheet';
 
 export interface CombatPanelController {
   syncUI: () => void;
+  applySyncedCombat: () => void;
   handleChatMessage: (msg: ChatMessage) => void;
 }
 
@@ -18,6 +28,9 @@ interface CombatEntry {
   characterId: number | null;
   initText: string;
   sortReason: '' | 'tot' | 'feat' | 'dex' | 'coin';
+  hp?: number | null;
+  maxHp?: number | null;
+  conditions?: string[];
 }
 
 const NUMERIC_RE = /^-?\d+(?:\.\d+)?$/;
@@ -243,10 +256,19 @@ export function populateCombatPanel(
     for (const [key, entry] of grouped) {
       if (!seen.has(key)) next.push(entry);
     }
+    const prevActiveIdx = activeKey
+      ? entries.findIndex((e) => e.key === activeKey)
+      : -1;
     entries = next;
 
     if (activeKey && !entries.some((e) => e.key === activeKey)) {
-      activeKey = entries[0]?.key ?? null;
+      if (entries.length === 0) {
+        activeKey = null;
+      } else {
+        const nextIdx =
+          prevActiveIdx >= 0 ? Math.min(prevActiveIdx, entries.length - 1) : 0;
+        activeKey = entries[nextIdx].key;
+      }
     }
   }
 
@@ -277,7 +299,18 @@ export function populateCombatPanel(
 
       const nameEl = document.createElement('span');
       nameEl.className = 'u-truncate';
-      nameEl.textContent = formatEntryLabel(entry);
+      const metaBits: string[] = [];
+      if (typeof entry.hp === 'number' && typeof entry.maxHp === 'number') {
+        metaBits.push(`${entry.hp}/${entry.maxHp}`);
+      } else if (typeof entry.hp === 'number') {
+        metaBits.push(`HP ${entry.hp}`);
+      }
+      if (entry.conditions && entry.conditions.length > 0) {
+        metaBits.push(entry.conditions.join(', '));
+      }
+      const baseLabel = formatEntryLabel(entry);
+      nameEl.textContent =
+        metaBits.length > 0 ? `${baseLabel} · ${metaBits.join(' · ')}` : baseLabel;
       nameEl.title = nameEl.textContent;
 
       const reasonEl = document.createElement('span');
@@ -476,6 +509,24 @@ export function populateCombatPanel(
       .map((id) => tokens.find((t) => t.id === id))
       .filter((t): t is Token => Boolean(t));
     if (wrappedRound) {
+      let templatesChanged = false;
+      for (let i = spellTemplates.length - 1; i >= 0; i--) {
+        const tpl = spellTemplates[i];
+        if (typeof tpl.roundsRemaining === 'number' && tpl.roundsRemaining > 0) {
+          tpl.roundsRemaining -= 1;
+          templatesChanged = true;
+          if (tpl.roundsRemaining <= 0) {
+            if (runtime.selectedTemplateId === tpl.id) {
+              runtime.selectedTemplateId = null;
+            }
+            spellTemplates.splice(i, 1);
+          }
+        }
+      }
+      if (templatesChanged) {
+        sendSyncAction({ action: 'templates:sync', templates: spellTemplates });
+        draw();
+      }
       evaluateCombatTurnAutomations('round-start', nextToks);
     }
     evaluateCombatTurnAutomations('turn-start', nextToks);
@@ -531,7 +582,7 @@ export function populateCombatPanel(
         tokMatch ||
         entryName === rollerName ||
         charName === rollerName ||
-        normalizeBaseName(entryName) === rollerBase
+        (groupSimilar && normalizeBaseName(entryName) === rollerBase)
       ) {
         entry.initText = totalStr;
         entry.sortReason = '';
@@ -544,19 +595,72 @@ export function populateCombatPanel(
     }
   }
 
-  function syncUI(): void {
-    const isGm = runtime.currentUser?.role === 'gm' || runtime.currentUser?.isAdmin;
-    gmRow.style.display = isGm ? 'flex' : 'none';
-    groupBtn.classList.toggle('active', groupSimilar);
-    centerBtn.classList.toggle('active', centerOnTurn);
-    void refreshCharCache().then(() => {
+  function applySyncedCombat(): void {
+    const prevStarted = combatStarted;
+    const prevRound = round;
+    const prevActive = activeKey;
+
+    if (combatState.entries.length > 0 || combatState.started) {
+      combatStarted = combatState.started;
+      round = combatState.round;
+      activeKey = combatState.activeKey;
+      entries = combatState.entries.map((e) => ({
+        key: e.key,
+        baseName: e.label,
+        tokenIds: [...e.tokenIds],
+        characterId: e.characterId ?? null,
+        initText: e.init !== null && e.init !== undefined ? String(e.init) : '',
+        sortReason: '',
+        hp: e.hp ?? null,
+        maxHp: e.maxHp ?? null,
+        conditions: e.conditions ? [...e.conditions] : undefined,
+      }));
+      renderList();
+
+      if (
+        combatStarted &&
+        activeKey &&
+        (!prevStarted || prevRound !== round || prevActive !== activeKey)
+      ) {
+        const activeEntry = entries.find((e) => e.key === activeKey);
+        if (activeEntry) {
+          const msg = `Round ${round} — ${formatEntryLabel(activeEntry)}'s turn!`;
+          showTurnBanner(msg, getEntryToken(activeEntry));
+        }
+      }
+    } else if (prevStarted && !combatState.started) {
+      combatStarted = false;
+      round = 0;
+      activeKey = null;
       syncEntriesFromTokens();
       renderList();
-    });
+    }
+  }
+
+  function syncUI(): void {
+    const isGm = Boolean(runtime.currentUser?.role === 'gm' || runtime.currentUser?.isAdmin);
+    gmRow.style.display = isGm ? 'flex' : 'none';
+    sortBtn.style.display = isGm ? '' : 'none';
+    startBtn.style.display = isGm ? '' : 'none';
+    nextBtn.style.display = isGm ? '' : 'none';
+    groupBtn.classList.toggle('active', groupSimilar);
+    centerBtn.classList.toggle('active', centerOnTurn);
+    if (combatState.started || combatState.entries.length > 0) {
+      applySyncedCombat();
+      return;
+    }
     syncEntriesFromTokens();
     renderList();
   }
 
+  void refreshCharCache().then(() => {
+    if (combatState.started || combatState.entries.length > 0) {
+      applySyncedCombat();
+    } else {
+      syncEntriesFromTokens();
+      renderList();
+    }
+  });
   syncUI();
-  return { syncUI, handleChatMessage };
+  return { syncUI, applySyncedCombat, handleChatMessage };
 }

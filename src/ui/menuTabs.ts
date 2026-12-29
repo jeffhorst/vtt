@@ -51,7 +51,7 @@ export function setupChatTab(
   toolbarRow.className = 'panel-row';
   toolbarRow.style.justifyContent = 'space-between';
   toolbarRow.style.alignItems = 'center';
-  toolbarRow.style.padding = '4px 2px 0 2px';
+  toolbarRow.style.padding = '0 2px';
   toolbarRow.style.flexShrink = '0';
   toolbarRow.style.gap = '6px';
 
@@ -118,9 +118,10 @@ export function setupChatTab(
   }
 
   function syncActionButtons(): void {
-    const authed = Boolean(runtime.currentUser);
-    archiveBtn.disabled = !authed || !hasMessages || busy;
-    clearBtn.disabled = !authed || !hasMessages || busy;
+    const isGm = runtime.currentUser?.role === 'gm';
+    toolbarRow.style.display = isGm ? '' : 'none';
+    archiveBtn.disabled = !isGm || !hasMessages || busy;
+    clearBtn.disabled = !isGm || !hasMessages || busy;
   }
 
   async function refreshChat(): Promise<void> {
@@ -194,7 +195,7 @@ export function setupChatTab(
   }
 
   clearBtn.addEventListener('click', async () => {
-    if (busy || !hasMessages) return;
+    if (runtime.currentUser?.role !== 'gm' || busy || !hasMessages) return;
     busy = true;
     syncActionButtons();
     try {
@@ -212,7 +213,7 @@ export function setupChatTab(
   });
 
   archiveBtn.addEventListener('click', async () => {
-    if (busy || !hasMessages) return;
+    if (runtime.currentUser?.role !== 'gm' || busy || !hasMessages) return;
     busy = true;
     syncActionButtons();
     try {
@@ -273,6 +274,8 @@ export function setupActorsTab(
   const listEl = document.createElement('div');
   listEl.className = 'vtt-list';
   listSection.body.appendChild(listEl);
+  listSection.section.style.display =
+    runtime.currentUser?.role === 'gm' ? '' : 'none';
 
   const pcsAcc = createAccordionSection(pane, 'PCs', true, 'actors-pcs');
   const npcsAcc = createAccordionSection(pane, 'NPCs', true, 'actors-npcs');
@@ -309,7 +312,10 @@ export function setupActorsTab(
           sec.cat,
           `New ${sec.cat.toUpperCase()}`
         );
-        const { character } = await api.createCharacter(payload);
+        const { character } = await api.createCharacter(
+          payload,
+          sec.cat === 'mob' ? runtime.activeSceneId : undefined
+        );
         await refreshCharacters();
         actorCallbacks?.onOpenSheet(character);
       } catch (err) {
@@ -403,7 +409,10 @@ export function setupActorsTab(
     }
 
     try {
-      const { characters } = await api.listCharacters();
+      const { characters } = await api.listCharacters(
+        undefined,
+        runtime.activeSceneId
+      );
       for (const [cat, cList] of catLists) {
         cList.textContent = '';
         const filtered = characters.filter((c) => c.category === cat);
@@ -488,9 +497,18 @@ export function setupActorsTab(
             const delBtn = document.createElement('button');
             delBtn.type = 'button';
             delBtn.className = 'btn-danger-x';
-            delBtn.textContent = 'X';
+            delBtn.textContent = '✕';
+            delBtn.title =
+              cat === 'mob' ? 'Remove mob from this scene' : 'Delete character';
             delBtn.addEventListener('click', async () => {
-              await api.deleteCharacter(char.id).catch(() => {});
+              const verb = cat === 'mob' ? 'Remove mob' : 'Delete character';
+              if (!window.confirm(`${verb} "${char.name}"?`)) return;
+              await api
+                .deleteCharacter(
+                  char.id,
+                  cat === 'mob' ? runtime.activeSceneId : undefined
+                )
+                .catch(() => {});
               await refreshCharacters();
             });
             actions.appendChild(delBtn);
@@ -508,7 +526,10 @@ export function setupActorsTab(
   }
 
   function renderTokens(): void {
+    const isGm = runtime.currentUser?.role === 'gm';
+    listSection.section.style.display = isGm ? '' : 'none';
     listEl.textContent = '';
+    if (!isGm) return;
     for (const token of tokens) {
       if (!isTokenVisibleToPlayers(token)) continue;
       const item = document.createElement('div');
@@ -762,6 +783,7 @@ export function setupScenesAccordion(
           delBtn.className = 'mini-btn';
           delBtn.textContent = '✕';
           delBtn.addEventListener('click', async () => {
+            if (!window.confirm(`Delete scene "${scene.name}"?`)) return;
             saveActiveSceneCamera();
             await flushDirtyBlobsNow();
             await api.deleteScene(scene.id);

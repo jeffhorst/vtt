@@ -1,4 +1,5 @@
 import { api } from '../api';
+import { runtime } from '../state';
 import type {
   FloatingWindowInstance,
   Pf1eCharacter,
@@ -123,7 +124,10 @@ export function openBestiaryPicker(callbacks: BestiaryPickerCallbacks): void {
         targetCategory,
         `New ${targetCategory.toUpperCase()}`
       );
-      const { character } = await api.createCharacter(payload);
+      const { character } = await api.createCharacter(
+        payload,
+        targetCategory === 'mob' ? runtime.activeSceneId : undefined
+      );
       await pickerCallbacks?.onCreated(character, false);
       pickerCallbacks?.onOpenSheet(character);
       win.setOpen(false);
@@ -253,9 +257,13 @@ export function openBestiaryPicker(callbacks: BestiaryPickerCallbacks): void {
     void openBestiaryHome(true);
   });
 
-  function renderEntryDetail(rule: Pf1eRuleDetail, pushHistory = true): void {
-    isHomeActive = false;
-    activeRuleId = rule.id;
+  function renderEntryDetail(
+    rule: Pf1eRuleDetail,
+    pushHistory = true,
+    isHome = false
+  ): void {
+    isHomeActive = isHome;
+    activeRuleId = isHome ? null : rule.id;
     currentRule = rule;
     if (pushHistory) pushNavHistory(rule.id);
     readerPane.textContent = '';
@@ -278,51 +286,61 @@ export function openBestiaryPicker(callbacks: BestiaryPickerCallbacks): void {
     titleEl.textContent = rule.title;
     titleWrap.appendChild(titleEl);
 
-    const actions = document.createElement('div');
-    actions.className = 'panel-row';
-    actions.style.gap = '6px';
-    actions.style.flexShrink = '0';
+    if (!isHome) {
+      const actions = document.createElement('div');
+      actions.className = 'panel-row';
+      actions.style.gap = '6px';
+      actions.style.flexShrink = '0';
 
-    const addBtn = document.createElement('button');
-    addBtn.type = 'button';
-    addBtn.className = 'mini-btn';
-    addBtn.textContent = `+ Add ${catLabel()}`;
+      const addBtn = document.createElement('button');
+      addBtn.type = 'button';
+      addBtn.className = 'mini-btn';
+      addBtn.textContent = `+ Add ${catLabel()}`;
 
-    const addPlaceBtn = document.createElement('button');
-    addPlaceBtn.type = 'button';
-    addPlaceBtn.className = 'mini-btn';
-    addPlaceBtn.textContent = '+ Place';
-    addPlaceBtn.title = `Add to ${catLabel()}s and place on map`;
+      const addPlaceBtn = document.createElement('button');
+      addPlaceBtn.type = 'button';
+      addPlaceBtn.className = 'mini-btn';
+      addPlaceBtn.textContent = '+ Place';
+      addPlaceBtn.title = `Add to ${catLabel()}s and place on map`;
 
-    const runImport = async (btn: HTMLButtonElement, placeOnMap: boolean) => {
-      addBtn.disabled = true;
-      addPlaceBtn.disabled = true;
-      const prev = btn.textContent;
-      btn.textContent = '...';
-      try {
-        const { character } = await api.importBestiaryCharacter(
-          rule.id,
-          targetCategory
-        );
-        await pickerCallbacks?.onCreated(character, placeOnMap);
-        btn.textContent = 'Added ✓';
-        setTimeout(() => {
-          btn.textContent = prev;
-          addBtn.disabled = false;
-          addPlaceBtn.disabled = false;
-        }, 900);
-      } catch {
-        btn.textContent = prev;
-        addBtn.disabled = false;
-        addPlaceBtn.disabled = false;
-      }
-    };
+      const runImport = async (btn: HTMLButtonElement, placeOnMap: boolean) => {
+        addBtn.disabled = true;
+        addPlaceBtn.disabled = true;
+        const prev = btn.textContent;
+        btn.textContent = '...';
+        try {
+          const { character } = await api.importBestiaryCharacter(
+            rule.id,
+            targetCategory,
+            targetCategory === 'mob' ? runtime.activeSceneId : undefined
+          );
+          await pickerCallbacks?.onCreated(character, placeOnMap);
+          btn.textContent = 'Added ✓';
+          setTimeout(() => {
+            btn.textContent = prev;
+            addBtn.disabled = false;
+            addPlaceBtn.disabled = false;
+          }, 900);
+        } catch (err) {
+          console.warn('Bestiary import failed:', err);
+          btn.textContent = 'Failed';
+          btn.title = err instanceof Error ? err.message : 'Import failed';
+          setTimeout(() => {
+            btn.textContent = prev;
+            addBtn.disabled = false;
+            addPlaceBtn.disabled = false;
+          }, 1500);
+        }
+      };
 
-    addBtn.addEventListener('click', () => void runImport(addBtn, false));
-    addPlaceBtn.addEventListener('click', () => void runImport(addPlaceBtn, true));
+      addBtn.addEventListener('click', () => void runImport(addBtn, false));
+      addPlaceBtn.addEventListener('click', () => void runImport(addPlaceBtn, true));
 
-    actions.append(addBtn, addPlaceBtn);
-    header.append(titleWrap, actions);
+      actions.append(addBtn, addPlaceBtn);
+      header.append(titleWrap, actions);
+    } else {
+      header.append(titleWrap);
+    }
     readerPane.appendChild(header);
 
     const content = document.createElement('div');
@@ -390,8 +408,7 @@ export function openBestiaryPicker(callbacks: BestiaryPickerCallbacks): void {
     readerPane.textContent = 'Loading...';
     try {
       const { rule } = await api.getPf1eRule('bestiary');
-      renderEntryDetail(rule, false);
-      isHomeActive = true;
+      renderEntryDetail(rule, false, true);
     } catch {
       readerPane.textContent = 'Select a Bestiary creature from the left.';
     }
@@ -608,8 +625,7 @@ export function openBestiaryPicker(callbacks: BestiaryPickerCallbacks): void {
     }
     blankBtn.title = `Create an empty custom ${catLabel()} character sheet`;
     if (currentRule) {
-      renderEntryDetail(currentRule, false);
-      if (activeNodePath === '__home__') isHomeActive = true;
+      renderEntryDetail(currentRule, false, isHomeActive);
     }
   };
 

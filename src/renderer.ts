@@ -1,4 +1,5 @@
 import {
+  isAutomationOverlayTemporarilyHidden,
   isAutomationRevealedToPlayers,
   isAutomationVisibleOnCanvas,
   renderActiveVfxToCtx,
@@ -7,13 +8,21 @@ import {
 import { computeAutoCenter, drawCircularAvatar } from './avatarCenter';
 import {
   computeVisibilityPolygon,
+  getSpellTemplateCells,
+  getTemplateVisibilityPolygon,
+  getTokensInSpellTemplate,
   pathfinderDistanceFt,
   pointInPolygon,
   resolveLightPosition,
+  resolveTemplateOrigin,
+  snapToGridCenter,
+  snapToGridIntersection,
 } from './geometry';
 import { renderPaintObjectsToCtx } from './paint/paintEngine';
+import { drawMapObjects, setMapObjectRedrawCallback } from './mapObjects';
 import {
   activeDrags,
+  activePings,
   activeRulers,
   automations,
   camera,
@@ -37,9 +46,11 @@ import {
   mapBufferCanvas,
   paintCanvas,
   paintPreviewCanvas,
+  paintState,
   resolveTokenVision,
   rulesConfig,
   runtime,
+  spellTemplates,
   tokens,
   walls,
   worldToCell,
@@ -48,9 +59,11 @@ import {
 import { drawSelectionGizmo } from './transformGizmo';
 import type {
   AmbientLightLevel,
+  AmbientZone,
   Bounds,
   LightSource,
   Point,
+  SpellTemplate,
   Segment,
   Token,
   VisibilityHit,
@@ -119,8 +132,11 @@ export function setOnFogRevealedCallback(cb: () => void): void {
   onFogRevealedCallback = cb;
 }
 
+let losRevision = 0;
+
 export function invalidateLosCache(): void {
   cachedVisionKey = '';
+  losRevision++;
 }
 
 export function forceFogRevealResync(): void {
@@ -135,12 +151,35 @@ export function initRenderer(targetCanvas: HTMLCanvasElement): void {
   }
   canvas = targetCanvas;
   ctx = context;
+  setMapObjectRedrawCallback(draw);
+
+  if (typeof ResizeObserver !== 'undefined') {
+    const ro = new ResizeObserver(() => resizeCanvas());
+    ro.observe(targetCanvas);
+  }
+  const watchDpr = () => {
+    const dpr = window.devicePixelRatio || 1;
+    const mq = window.matchMedia(`(resolution: ${dpr}dppx)`);
+    const onDprChange = () => {
+      resizeCanvas();
+      watchDpr();
+    };
+    mq.addEventListener('change', onDprChange, { once: true });
+  };
+  watchDpr();
 }
 
 export function resizeCanvas(): void {
   const dpr = window.devicePixelRatio || 1;
-  canvas.width = Math.floor(window.innerWidth * dpr);
-  canvas.height = Math.floor(window.innerHeight * dpr);
+  const cssW = canvas.clientWidth || window.innerWidth;
+  const cssH = canvas.clientHeight || window.innerHeight;
+  const nextW = Math.floor(cssW * dpr);
+  const nextH = Math.floor(cssH * dpr);
+  if (canvas.width === nextW && canvas.height === nextH) {
+    return;
+  }
+  canvas.width = nextW;
+  canvas.height = nextH;
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   draw();
 }
@@ -169,6 +208,172 @@ function stepToRgb(step: number): string {
   if (step <= 0) return DARKNESS_RGB;
   if (step === 1) return DIM_RGB;
   return NORMAL_RGB;
+}
+
+export function traceAmbientZonePath(
+  targetCtx: CanvasRenderingContext2D,
+  z: { shape: 'rect' | 'circle'; x: number; y: number; w: number; h: number }
+): void {
+  targetCtx.beginPath();
+  if (z.shape === 'circle') {
+    const rx = Math.max(4, z.w / 2);
+    const ry = Math.max(4, z.h / 2);
+    targetCtx.ellipse(z.x, z.y, rx, ry, 0, 0, Math.PI * 2);
+  } else {
+    targetCtx.rect(z.x - z.w / 2, z.y - z.h / 2, z.w, z.h);
+  }
+}
+
+export function isPointInAmbientZone(
+  wx: number,
+  wy: number,
+  z: AmbientZone
+): boolean {
+  const hw = Math.max(4, z.w / 2);
+  const hh = Math.max(4, z.h / 2);
+  if (z.shape === 'circle') {
+    const dx = (wx - z.x) / hw;
+    const dy = (wy - z.y) / hh;
+    return dx * dx + dy * dy <= 1;
+  }
+  return Math.abs(wx - z.x) <= hw && Math.abs(wy - z.y) <= hh;
+}
+
+export function findAmbientZoneAt(wx: number, wy: number): AmbientZone | null {
+  for (let i = lighting.zones.length - 1; i >= 0; i--) {
+    if (isPointInAmbientZone(wx, wy, lighting.zones[i])) {
+      return lighting.zones[i];
+    }
+  }
+  return null;
+}
+
+function getEffectiveAmbientStepAt(
+  wx: number,
+  wy: number,
+  baseStep: number
+): number {
+  if (!lighting.enabled || lighting.zones.length === 0) return baseStep;
+  let step = baseStep;
+  for (const z of lighting.zones) {
+    if (!z.enabled) continue;
+    if (isPointInAmbientZone(wx, wy, z)) {
+      step = ambientToStep(z.ambient);
+    }
+  }
+  return step;
+}
+
+function ambientZoneStyle(level: AmbientLightLevel): {
+  stroke: string;
+  fill: string;
+  label: string;
+} {
+  switch (level) {
+    case 'bright':
+      return {
+        stroke: '#fef08a',
+        fill: 'rgba(254, 240, 138, 0.11)',
+        label: 'Bright',
+      };
+    case 'normal':
+      return {
+        stroke: '#fbbf24',
+        fill: 'rgba(251, 191, 36, 0.11)',
+        label: 'Normal',
+      };
+    case 'dim':
+      return {
+        stroke: '#60a5fa',
+        fill: 'rgba(96, 165, 250, 0.11)',
+        label: 'Dim',
+      };
+    case 'darkness':
+      return {
+        stroke: '#818cf8',
+        fill: 'rgba(67, 56, 202, 0.16)',
+        label: 'Darkness',
+      };
+  }
+}
+
+export function resolveDraftAmbientZoneBounds(draft: {
+  shape: 'rect' | 'circle';
+  startX: number;
+  startY: number;
+  curX: number;
+  curY: number;
+}): { x: number; y: number; w: number; h: number } {
+  if (draft.shape === 'circle') {
+    const r = Math.hypot(draft.curX - draft.startX, draft.curY - draft.startY);
+    return { x: draft.startX, y: draft.startY, w: r * 2, h: r * 2 };
+  }
+  return {
+    x: (draft.startX + draft.curX) / 2,
+    y: (draft.startY + draft.curY) / 2,
+    w: Math.abs(draft.curX - draft.startX),
+    h: Math.abs(draft.curY - draft.startY),
+  };
+}
+
+function drawAmbientZonesGmOverlay(): void {
+  const showZones =
+    lighting.zones.length > 0 &&
+    (lighting.enabled ||
+      runtime.activeTool === 'draw-ambient-zone' ||
+      runtime.selectedAmbientZoneId !== null);
+
+  if (showZones) {
+    for (const z of lighting.zones) {
+      const st = ambientZoneStyle(z.ambient);
+      const isSelected = z.id === runtime.selectedAmbientZoneId;
+      ctx.save();
+      ctx.globalAlpha = z.enabled ? 1 : 0.4;
+      traceAmbientZonePath(ctx, z);
+      ctx.fillStyle = st.fill;
+      ctx.fill();
+      ctx.strokeStyle = isSelected ? '#ffffff' : st.stroke;
+      ctx.lineWidth = (isSelected ? 2.5 : 1.5) / camera.zoom;
+      if (!isSelected) {
+        ctx.setLineDash([8 / camera.zoom, 5 / camera.zoom]);
+      }
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Compact label pill
+      const fontSize = Math.max(10, 12 / camera.zoom);
+      ctx.font = `600 ${fontSize}px system-ui, sans-serif`;
+      const text = `${z.name} • ${st.label}${z.enabled ? '' : ' (Off)'}`;
+      const padX = 6 / camera.zoom;
+      const padY = 3 / camera.zoom;
+      const tw = ctx.measureText(text).width;
+      const lx = z.x - tw / 2 - padX;
+      const ly = z.y - fontSize / 2 - padY;
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.82)';
+      ctx.fillRect(lx, ly, tw + padX * 2, fontSize + padY * 2);
+      ctx.fillStyle = st.stroke;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(text, z.x, z.y);
+      ctx.restore();
+    }
+  }
+
+  // Live drag preview while drawing a new Ambient Zone
+  if (runtime.draftAmbientZone) {
+    const d = runtime.draftAmbientZone;
+    const b = resolveDraftAmbientZoneBounds(d);
+    const st = ambientZoneStyle(d.ambient);
+    ctx.save();
+    traceAmbientZonePath(ctx, { shape: d.shape, ...b });
+    ctx.fillStyle = st.fill;
+    ctx.fill();
+    ctx.strokeStyle = st.stroke;
+    ctx.lineWidth = 2 / camera.zoom;
+    ctx.setLineDash([6 / camera.zoom, 4 / camera.zoom]);
+    ctx.stroke();
+    ctx.restore();
+  }
 }
 
 /**
@@ -243,6 +448,12 @@ function getVisionFrameState(): VisionFrameState {
     `${bounds.left},${bounds.top},${bounds.right},${bounds.bottom}`,
     `${grid.size},${grid.offsetX},${grid.offsetY},${rulesConfig.feetPerSquare}`,
     `${los.enabled ? 1 : 0},${lighting.enabled ? 1 : 0},${lighting.ambient},${lighting.visionMode},${runtime.charactersLoaded ? 1 : 0}`,
+    lighting.zones
+      .map(
+        (z) =>
+          `${z.id}:${z.shape}:${z.ambient}:${z.enabled ? 1 : 0}:${Math.round(z.x)},${Math.round(z.y)},${Math.round(z.w)},${Math.round(z.h)}`
+      )
+      .join(';'),
     pcTokens
       .map((t) => {
         const v = resolveTokenVision(t);
@@ -414,7 +625,8 @@ export function isWorldPointSeenByParty(px: number, py: number): boolean {
     }
 
     // 3. Ambient illumination >= Dim (when not suppressed by magical darkness)
-    if (!inMagicalDarkness && state.baseAmbientStep >= 1) {
+    const localAmbientStep = getEffectiveAmbientStepAt(px, py, state.baseAmbientStep);
+    if (!inMagicalDarkness && localAmbientStep >= 1) {
       return true;
     }
 
@@ -541,6 +753,24 @@ function revealDynamicFog(): void {
         target.fillRect(0, 0, w, h);
       }
 
+      // 2b. Per-room Ambient Zones (bright/normal/dim zones reveal fog; darkness zones suppress auto-reveal)
+      if (lighting.enabled && lighting.zones.length > 0 && !v.vision.seeInDarkness) {
+        for (const z of lighting.zones) {
+          if (!z.enabled) continue;
+          const zStep = ambientToStep(z.ambient);
+          if (zStep >= 1) {
+            traceAmbientZonePath(target, z);
+            target.fill();
+          } else {
+            target.save();
+            target.globalCompositeOperation = 'destination-out';
+            traceAmbientZonePath(target, z);
+            target.fill();
+            target.restore();
+          }
+        }
+      }
+
       // 3. Darkvision radius
       if (v.vision.darkvisionFt > 0) {
         const dvPx = feetToWorldPx(v.vision.darkvisionFt);
@@ -568,7 +798,11 @@ function revealDynamicFog(): void {
     }
   };
 
-  if (state.darknessSpells.length === 0) {
+  const hasDarknessZones =
+    lighting.enabled &&
+    lighting.zones.some((z) => z.enabled && ambientToStep(z.ambient) === 0);
+
+  if (state.darknessSpells.length === 0 && !hasDarknessZones) {
     fogCtx.save();
     fogCtx.globalCompositeOperation = 'destination-out';
     fogCtx.fillStyle = '#000000';
@@ -1110,16 +1344,24 @@ function drawLightingAndLos(): void {
   }
 
   const dpr = window.devicePixelRatio || 1;
-  if (
-    lightMaskCanvas.width !== canvas.width ||
-    lightMaskCanvas.height !== canvas.height
-  ) {
-    lightMaskCanvas.width = canvas.width;
-    lightMaskCanvas.height = canvas.height;
+  // Render soft lighting mask at 0.5x backing resolution (4x fill-rate savings on 4K displays)
+  const LIGHT_MASK_SCALE = 0.5;
+  const maskW = Math.max(1, Math.round(canvas.width * LIGHT_MASK_SCALE));
+  const maskH = Math.max(1, Math.round(canvas.height * LIGHT_MASK_SCALE));
+  if (lightMaskCanvas.width !== maskW || lightMaskCanvas.height !== maskH) {
+    lightMaskCanvas.width = maskW;
+    lightMaskCanvas.height = maskH;
   }
 
   lightMaskCtx.save();
-  lightMaskCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  lightMaskCtx.setTransform(
+    dpr * LIGHT_MASK_SCALE,
+    0,
+    0,
+    dpr * LIGHT_MASK_SCALE,
+    0,
+    0
+  );
   lightMaskCtx.globalCompositeOperation = 'source-over';
   // Pass 1: Base backdrop is Darkness everywhere (covers unlit areas AND out-of-LoS areas)
   lightMaskCtx.fillStyle = DARKNESS_RGB;
@@ -1146,6 +1388,31 @@ function drawLightingAndLos(): void {
       const h = window.innerHeight / camera.zoom + 40;
       lightMaskCtx.fillRect(left, top, w, h);
     }
+  }
+
+  // Pass 2b: Per-room Ambient Zones (override ambient level inside each enabled zone within Party LoS)
+  if (lighting.enabled && lighting.zones.length > 0) {
+    lightMaskCtx.globalCompositeOperation = 'source-over';
+    for (const z of lighting.zones) {
+      if (!z.enabled) continue;
+      const zColor = stepToRgb(ambientToStep(z.ambient));
+      lightMaskCtx.fillStyle = zColor;
+      if (los.enabled) {
+        for (const v of state.pcViewers) {
+          lightMaskCtx.save();
+          if (tracePolyPath(lightMaskCtx, v.nudgedLosPoly)) {
+            lightMaskCtx.clip();
+            traceAmbientZonePath(lightMaskCtx, z);
+            lightMaskCtx.fill();
+          }
+          lightMaskCtx.restore();
+        }
+      } else {
+        traceAmbientZonePath(lightMaskCtx, z);
+        lightMaskCtx.fill();
+      }
+    }
+    lightMaskCtx.globalCompositeOperation = 'lighten';
   }
 
   // Pass 3: Active Light Sources
@@ -1330,7 +1597,7 @@ function drawLightingAndLos(): void {
   ctx.save();
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.globalCompositeOperation = 'multiply';
-  ctx.drawImage(lightMaskCanvas, 0, 0);
+  ctx.drawImage(lightMaskCanvas, 0, 0, canvas.width, canvas.height);
   ctx.restore();
 }
 
@@ -1603,6 +1870,33 @@ function drawPaint(): void {
   ctx.drawImage(paintPreviewCanvas, 0, 0);
 }
 
+function drawPaintBrushCursor(): void {
+  if (
+    runtime.activeTool !== 'paint' ||
+    paintState.tool !== 'erase' ||
+    !runtime.cursorWorldPos
+  ) {
+    return;
+  }
+  const { x, y } = runtime.cursorWorldPos;
+  const invZoom = 1 / camera.zoom;
+  const r = Math.max(0.5, paintState.size / 2);
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.strokeStyle = 'rgba(0, 0, 0, 0.55)';
+  ctx.lineWidth = 3 * invZoom;
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = 1.5 * invZoom;
+  ctx.stroke();
+  ctx.restore();
+}
+
 function drawAutomations(gmOverlayPass = false): void {
   if (automations.length === 0) return;
   const isGm = isEffectiveGmMapView();
@@ -1612,6 +1906,7 @@ function drawAutomations(gmOverlayPass = false): void {
   const invZoom = 1 / camera.zoom;
 
   for (const a of automations) {
+    if (isAutomationOverlayTemporarilyHidden(a.id)) continue;
     if (!isAutomationVisibleOnCanvas(a)) continue;
     const origin = resolveAutomationOrigin(a.shape);
     if (!isGm && !isFogRevealedAt(origin.x, origin.y) && !isWorldPointSeenByParty(origin.x, origin.y)) {
@@ -1806,6 +2101,328 @@ function drawAutomationPlacementPreview(): void {
   ctx.restore();
 }
 
+function hexWithAlpha(hex: string, alpha: number): string {
+  const clamped = Math.max(0, Math.min(1, alpha));
+  const a = Math.round(clamped * 255)
+    .toString(16)
+    .padStart(2, '0');
+  return `${hex}${a}`;
+}
+
+const templateGeomCache = new Map<
+  string,
+  { visPoly: Point[] | null; cells: { col: number; row: number }[] }
+>();
+
+function getCachedTemplateGeometry(
+  tpl: Pick<
+    SpellTemplate,
+    'kind' | 'x' | 'y' | 'sizeFt' | 'angleRad' | 'clipWalls' | 'attachedTokenId'
+  >
+): {
+  visPoly: Point[] | null;
+  cells: { col: number; row: number }[];
+} {
+  const origin = resolveTemplateOrigin(tpl);
+  const clip = tpl.clipWalls !== false;
+  const key = `${tpl.kind}|${origin.x.toFixed(1)},${origin.y.toFixed(1)}|${tpl.sizeFt}|${(tpl.angleRad ?? 0).toFixed(4)}|${clip ? losRevision : -1}|${grid.size},${grid.offsetX},${grid.offsetY}|${rulesConfig.feetPerSquare}`;
+  const cached = templateGeomCache.get(key);
+  if (cached) return cached;
+
+  const visPoly = getTemplateVisibilityPolygon(tpl);
+  const cells = getSpellTemplateCells(tpl, visPoly);
+  if (templateGeomCache.size > 64) {
+    templateGeomCache.clear();
+  }
+  const entry = { visPoly, cells };
+  templateGeomCache.set(key, entry);
+  return entry;
+}
+
+function drawSingleSpellTemplate(
+  tpl: Pick<
+    SpellTemplate,
+    | 'kind'
+    | 'x'
+    | 'y'
+    | 'sizeFt'
+    | 'angleRad'
+    | 'color'
+    | 'opacity'
+    | 'clipWalls'
+    | 'attachedTokenId'
+    | 'roundsRemaining'
+  >,
+  opts: { isSelected?: boolean; isPreview?: boolean } = {}
+): void {
+  const gs = Math.max(1, grid.size);
+  const scale = rulesConfig.feetPerSquare || 5;
+  const lenPx = Math.max(gs * 0.5, (tpl.sizeFt / scale) * gs);
+  const invZoom = 1 / camera.zoom;
+  const baseColor = tpl.color || '#f97316';
+  const opMul = tpl.opacity ?? 1;
+  const origin = resolveTemplateOrigin(tpl);
+  const { visPoly, cells } = getCachedTemplateGeometry(tpl);
+
+  ctx.save();
+
+  // 1. Highlight affected PF1e 5ft grid squares (already filtered by LoE walls if clipWalls !== false)
+  ctx.fillStyle = hexWithAlpha(
+    baseColor,
+    (opts.isPreview ? 0.14 : 0.2) * opMul
+  );
+  ctx.strokeStyle = hexWithAlpha(baseColor, 0.35 * opMul);
+  ctx.lineWidth = 1 * invZoom;
+  for (const cell of cells) {
+    const rx = cell.col * gs + grid.offsetX;
+    const ry = cell.row * gs + grid.offsetY;
+    ctx.fillRect(rx, ry, gs, gs);
+    ctx.strokeRect(rx, ry, gs, gs);
+  }
+
+  // 2. Crisp geometric overlay & outline (clipped by LoE visibility polygon if clipWalls !== false)
+  ctx.save();
+  if (visPoly && visPoly.length >= 3) {
+    ctx.beginPath();
+    ctx.moveTo(visPoly[0].x, visPoly[0].y);
+    for (let i = 1; i < visPoly.length; i++) {
+      ctx.lineTo(visPoly[i].x, visPoly[i].y);
+    }
+    ctx.closePath();
+    ctx.clip();
+  }
+
+  ctx.fillStyle = hexWithAlpha(
+    baseColor,
+    (opts.isPreview ? 0.1 : 0.14) * opMul
+  );
+  ctx.strokeStyle = opts.isSelected ? '#ffe066' : baseColor;
+  ctx.lineWidth = (opts.isSelected ? 3 : 2) * invZoom;
+  if (opts.isPreview) {
+    ctx.setLineDash([7 * invZoom, 5 * invZoom]);
+  }
+
+  let labelX = origin.x;
+  let labelY = origin.y - 14 * invZoom;
+
+  if (tpl.kind === 'radius') {
+    ctx.beginPath();
+    ctx.arc(origin.x, origin.y, lenPx, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  } else if (tpl.kind === 'cube') {
+    const half = lenPx / 2;
+    ctx.beginPath();
+    ctx.rect(origin.x - half, origin.y - half, lenPx, lenPx);
+    ctx.fill();
+    ctx.stroke();
+  } else if (tpl.kind === 'cone') {
+    const a0 = tpl.angleRad - Math.PI / 4;
+    const a1 = tpl.angleRad + Math.PI / 4;
+    ctx.beginPath();
+    ctx.moveTo(origin.x, origin.y);
+    ctx.arc(origin.x, origin.y, lenPx, a0, a1);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    labelX = origin.x + Math.cos(tpl.angleRad) * (lenPx * 0.55);
+    labelY = origin.y + Math.sin(tpl.angleRad) * (lenPx * 0.55);
+  } else {
+    const x2 = origin.x + Math.cos(tpl.angleRad) * lenPx;
+    const y2 = origin.y + Math.sin(tpl.angleRad) * lenPx;
+    const nx = -Math.sin(tpl.angleRad) * (gs * 0.5);
+    const ny = Math.cos(tpl.angleRad) * (gs * 0.5);
+    ctx.beginPath();
+    ctx.moveTo(origin.x + nx, origin.y + ny);
+    ctx.lineTo(x2 + nx, y2 + ny);
+    ctx.lineTo(x2 - nx, y2 - ny);
+    ctx.lineTo(origin.x - nx, origin.y - ny);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    labelX = (origin.x + x2) / 2;
+    labelY = (origin.y + y2) / 2;
+  }
+  ctx.restore();
+
+  ctx.setLineDash([]);
+
+  // 3. Highlight affected visible tokens inside the template
+  const hitTokens = getTokensInSpellTemplate(tpl, isTokenVisibleToPlayers, cells);
+  if (hitTokens.length > 0) {
+    ctx.save();
+    ctx.strokeStyle = opts.isSelected ? '#ffe066' : baseColor;
+    ctx.lineWidth = 3 * invZoom;
+    ctx.setLineDash([4 * invZoom, 3 * invZoom]);
+    for (const tok of hitTokens) {
+      const r = (tok.size ?? getTokenRadius()) + 4 * invZoom;
+      ctx.beginPath();
+      ctx.arc(tok.x, tok.y, r, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // Origin anchor dot
+  ctx.beginPath();
+  ctx.arc(origin.x, origin.y, 4.5 * invZoom, 0, Math.PI * 2);
+  ctx.fillStyle = opts.isSelected ? '#ffe066' : baseColor;
+  ctx.fill();
+  ctx.lineWidth = 1.5 * invZoom;
+  ctx.strokeStyle = '#0b0f19';
+  ctx.stroke();
+
+  // Size + hit count + duration badge label
+  const kindLabel =
+    tpl.kind === 'cone'
+      ? 'Cone'
+      : tpl.kind === 'radius'
+        ? 'Radius'
+        : tpl.kind === 'cube'
+          ? 'Cube'
+          : 'Line';
+  const parts = [`${tpl.sizeFt} ft ${kindLabel}`];
+  if (hitTokens.length > 0) {
+    parts.push(`${hitTokens.length} hit`);
+  }
+  if (typeof tpl.roundsRemaining === 'number' && tpl.roundsRemaining > 0) {
+    parts.push(`${tpl.roundsRemaining} rd`);
+  }
+  const text = parts.join(' · ');
+  ctx.font = `bold ${11 * invZoom}px system-ui, sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.lineWidth = 3 * invZoom;
+  ctx.strokeStyle = 'rgba(11, 15, 25, 0.9)';
+  ctx.strokeText(text, labelX, labelY);
+  ctx.fillStyle = opts.isSelected ? '#ffe066' : '#f8fafc';
+  ctx.fillText(text, labelX, labelY);
+
+  ctx.restore();
+}
+
+function defaultTemplateColor(kind: SpellTemplate['kind']): string {
+  if (kind === 'cone') return '#f97316';
+  if (kind === 'radius') return '#ef4444';
+  if (kind === 'cube') return '#22c55e';
+  return '#38bdf8';
+}
+
+function drawSpellTemplates(): void {
+  for (const tpl of spellTemplates) {
+    drawSingleSpellTemplate(tpl, {
+      isSelected: tpl.id === runtime.selectedTemplateId,
+    });
+  }
+
+  if (runtime.pendingTemplateDraft) {
+    const d = runtime.pendingTemplateDraft;
+    drawSingleSpellTemplate(
+      {
+        kind: d.kind,
+        x: d.x,
+        y: d.y,
+        sizeFt: d.sizeFt,
+        angleRad: d.angleRad,
+        color: defaultTemplateColor(d.kind),
+        clipWalls: true,
+      },
+      { isPreview: true }
+    );
+    return;
+  }
+
+  if (
+    (runtime.activeTool === 'aoe-cone' ||
+      runtime.activeTool === 'aoe-radius' ||
+      runtime.activeTool === 'aoe-line' ||
+      runtime.activeTool === 'aoe-cube') &&
+    runtime.cursorWorldPos
+  ) {
+    const kind =
+      runtime.activeTool === 'aoe-cone'
+        ? 'cone'
+        : runtime.activeTool === 'aoe-radius'
+          ? 'radius'
+          : runtime.activeTool === 'aoe-cube'
+            ? 'cube'
+            : 'line';
+    const scale = rulesConfig.feetPerSquare || 5;
+    const isOddSquares = Math.round(runtime.aoeSizeFt / scale) % 2 === 1;
+    const origin =
+      kind === 'line' || (kind === 'cube' && isOddSquares)
+        ? snapToGridCenter(runtime.cursorWorldPos.x, runtime.cursorWorldPos.y)
+        : snapToGridIntersection(
+            runtime.cursorWorldPos.x,
+            runtime.cursorWorldPos.y
+          );
+    drawSingleSpellTemplate(
+      {
+        kind,
+        x: origin.x,
+        y: origin.y,
+        sizeFt: runtime.aoeSizeFt,
+        angleRad: 0,
+        color: defaultTemplateColor(kind),
+        clipWalls: true,
+      },
+      { isPreview: true }
+    );
+  }
+}
+
+function drawMapPings(): boolean {
+  if (activePings.length === 0) return false;
+  const now = performance.now();
+  const invZoom = 1 / camera.zoom;
+  const maxR = Math.max(grid.size * 1.15, 52 * invZoom);
+
+  for (let i = activePings.length - 1; i >= 0; i--) {
+    const ping = activePings[i];
+    const elapsed = now - ping.createdAt;
+    if (elapsed >= ping.durationMs) {
+      activePings.splice(i, 1);
+      continue;
+    }
+    const t = Math.max(0, Math.min(1, elapsed / ping.durationMs));
+    const fade = 1 - t;
+
+    ctx.save();
+    // 2 staggered expanding ripple rings
+    for (let ring = 0; ring < 2; ring++) {
+      const rt = (t * 2 + ring * 0.45) % 1;
+      const rAlpha = (1 - rt) * fade;
+      const radius = 6 * invZoom + rt * maxR;
+      ctx.beginPath();
+      ctx.arc(ping.x, ping.y, radius, 0, Math.PI * 2);
+      ctx.strokeStyle = hexWithAlpha(ping.color || '#facc15', rAlpha);
+      ctx.lineWidth = (3.5 - rt * 2) * invZoom;
+      ctx.stroke();
+    }
+
+    // Center dot
+    ctx.beginPath();
+    ctx.arc(ping.x, ping.y, 5 * invZoom, 0, Math.PI * 2);
+    ctx.fillStyle = hexWithAlpha(ping.color || '#facc15', fade);
+    ctx.fill();
+
+    // Sender label
+    if (ping.label) {
+      ctx.font = `bold ${11 * invZoom}px system-ui, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'bottom';
+      ctx.lineWidth = 3 * invZoom;
+      ctx.strokeStyle = `rgba(11, 15, 25, ${(0.85 * fade).toFixed(2)})`;
+      ctx.strokeText(ping.label, ping.x, ping.y - 10 * invZoom);
+      ctx.fillStyle = hexWithAlpha('#f8fafc', fade);
+      ctx.fillText(ping.label, ping.x, ping.y - 10 * invZoom);
+    }
+    ctx.restore();
+  }
+
+  return activePings.length > 0;
+}
+
 function renderFrameNow(): void {
   rafId = null;
   const isGm = isEffectiveGmMapView();
@@ -1841,6 +2458,7 @@ function renderFrameNow(): void {
   drawMap();
   drawGrid();
   drawPaint();
+  drawMapObjects(ctx);
 
   if (!isGm) {
     // In Player view, draw doors/walls and player-visible automations before lighting & fog
@@ -1856,25 +2474,37 @@ function renderFrameNow(): void {
   if (isGm) {
     drawWalls();
     drawAutomations(true);
+    drawAmbientZonesGmOverlay();
   }
 
   drawFog();
+  drawSpellTemplates();
+  const hasActivePings = drawMapPings();
   drawMeasurements();
   drawWallSelectionOverlay(ctx);
   drawSelectionGizmo(ctx);
   drawWallSnapIndicator();
   drawLightPlacementCursor();
   drawAutomationPlacementPreview();
+  drawPaintBrushCursor();
   ctx.restore();
 
   if (
-    hasActiveVfx ||
-    hasActiveShake ||
-    (runtime.mapIsAnimated && Boolean(runtime.mapImage))
+    !document.hidden &&
+    (hasActiveVfx ||
+      hasActiveShake ||
+      hasActivePings ||
+      (runtime.mapIsAnimated && Boolean(runtime.mapImage)))
   ) {
     draw();
   }
 }
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) {
+    draw();
+  }
+});
 
 export function draw(): void {
   if (rafId !== null) return;

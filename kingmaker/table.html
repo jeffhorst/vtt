@@ -1,0 +1,30 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Stag Lord’s Fort · Arena VTT</title><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+*{box-sizing:border-box}body{margin:0;background:#141e20;color:#f4eddc;font:14px system-ui;--gold:#e1c087;--muted:#acc0b9;--rule:#344543;display:grid;grid-template-columns:minmax(0,1fr) 286px;grid-template-rows:70px 1fr;height:100dvh;overflow:hidden}
+header{grid-column:1/-1;display:flex;align-items:center;gap:19px;padding:0 23px;border-bottom:1px solid var(--rule);background:#132021}
+h1{font:26px Georgia;margin:0;letter-spacing:-.4px}small,h2,.tag{color:var(--gold);font:bold 10px system-ui;letter-spacing:1.65px;text-transform:uppercase}
+header svg{width:38px;height:44px}header div{flex:1}header span{color:var(--muted);font-size:12px}
+main{position:relative;min-width:0;min-height:0}canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none;cursor:grab}#overlay{pointer-events:none}
+nav,footer,#tip,.compass{position:absolute;display:flex;align-items:center;border:1px solid #46504b;border-radius:9px;background:#122021f5;box-shadow:0 4px 16px #0004;gap:3px;padding:5px}
+nav{left:14px;top:13px}footer{bottom:13px;left:14px}button{background:transparent;color:inherit;border:1px solid transparent;border-radius:5px;padding:7px 10px;font:600 12px system-ui;cursor:pointer}
+button:hover,button:focus-visible{background:#394b49}button.active,button[aria-pressed=true]{color:#fff0d3;border-color:#89744f;background:#433d2e}button:disabled{opacity:.45;cursor:default}
+#tip{bottom:13px;right:14px;padding:12px 15px;pointer-events:none;font-size:12px;max-width:50%}
+.compass{right:14px;top:13px;font:17px Georgia;color:var(--gold);padding:9px}.compass:before{content:'↑';margin-right:3px}
+aside{min-height:0;border-left:1px solid var(--rule);display:flex;flex-direction:column;background:#172627}
+#list{flex:1;overflow:auto;scrollbar-width:thin;padding:2px 12px 12px;scrollbar-color:#526663 transparent}
+h2{margin:15px 6px 6px;display:flex;justify-content:space-between}
+.row{width:100%;display:flex;align-items:center;gap:10px;text-align:left;padding:4px 6px;font-size:13px;font-weight:500}
+.row img{width:31px;height:31px;border:2px solid var(--c);border-radius:50%}.row em{margin-left:auto;font:11px system-ui;color:var(--muted)}
+#details{padding:14px 17px;border-top:1px solid var(--rule);font-size:12px;color:var(--muted);line-height:1.6}#details b{color:#fff1d2;font-size:14px}#details button{border:1px solid #61746b;margin-top:5px}
+#status{padding:12px 18px;border-bottom:1px solid var(--rule);font-size:12px;color:var(--muted)}#status b{color:#98e4bd}
+#zoom{width:48px;text-align:center;font-size:12px;color:var(--muted)}
+@media(max-width:950px){body{grid-template-columns:minmax(0,1fr) 217px}#tip,header span{display:none}header{gap:6px;padding:0 10px}nav{flex-wrap:wrap;max-width:80%}h1{font-size:21px}}
+@media(max-width:680px){body{display:flex;flex-direction:column}main{flex:1}header{min-height:64px}header svg,header small,.compass{display:none}aside{height:26vh;flex-direction:row}#status{display:none}#details{width:40%;overflow:auto}button{padding:6px}nav{max-width:98%;left:3px;top:3px}}
+</style></head><body>
+<header><svg viewBox="0 0 50 58" fill="none" stroke="#e1c087" stroke-width="2.5" stroke-linejoin="round"><path d="M25 3 46 10V30L38 44 25 54 12 44 4 30V10Z"/><path d="M25 42 18 29 25 25 32 29Z M20 28 11 19 12 12 M30 28 39 19 38 12 M15 23 18 14 M35 23 32 14 M18 29 11 27 M32 29 39 27"/></svg>
+<div><small>Arena VTT &nbsp; / &nbsp; Kingmaker</small><h1>Stag Lord’s Fort</h1></div><span>Day 17 &nbsp; · &nbsp; Courtyard &nbsp; · &nbsp; Rev. 229</span><button id="undo">Undo</button><button id="reset">Reset</button><button id="save">Export</button><button id="load">Load</button><input type="file" accept=".json" id="file" hidden></header>
+<main><canvas id="table"></canvas><canvas id="overlay"></canvas><nav><button id="move" class="active">Move</button><button id="ruler">Measure</button><button id="grid">Grid</button><button id="names">Names</button><button id="mounts">Horses</button></nav><div class="compass">N</div>
+<footer><button id="minus">−</button><span id="zoom"></span><button id="plus">+</button><button id="fit">Fort</button><button id="yard">Gate</button></footer><div id="tip">Drag a token or the map · Scroll to zoom</div></main>
+<aside><div id="status"><b>●</b> &nbsp;Planning only &nbsp;·&nbsp; 5 ft per square</div><div id="list"></div><div id="details"></div></aside>
+<img id="map" hidden src="data:image/webp;base64,MAP_DATA">
+<script>/*BUNDLE*/</script></body></html>

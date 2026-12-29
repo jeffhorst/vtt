@@ -7,6 +7,8 @@ import type {
   ChatMessage,
   HandoutFileKind,
   HandoutItem,
+  Pf1eCatalogItem,
+  Pf1eCatalogSources,
   Pf1eCharacter,
   Pf1eCodexNode,
   Pf1eRuleDetail,
@@ -363,16 +365,138 @@ export const api = {
       method: 'DELETE',
     }),
 
-  listCharacters: () =>
-    jsonRequest<{ characters: Pf1eCharacter[] }>('/api/characters'),
+  getPf1eCatalogSources: () =>
+    jsonRequest<Pf1eCatalogSources>('/api/rules/pf1e/catalog/sources'),
+
+  getPf1eCatalog: (
+    kind: string,
+    filters?: {
+      q?: string;
+      publishers?: string[];
+      includeBooks?: string[];
+      excludeBooks?: string[];
+      includeTags?: string[];
+      excludeTags?: string[];
+      limit?: number;
+    }
+  ) => {
+    const qs = new URLSearchParams();
+    if (filters?.q) qs.set('q', filters.q);
+    if (filters?.publishers && filters.publishers.length > 0) {
+      qs.set('publishers', filters.publishers.join(','));
+    }
+    if (filters?.includeBooks && filters.includeBooks.length > 0) {
+      qs.set('includeBooks', filters.includeBooks.join(','));
+    }
+    if (filters?.excludeBooks && filters.excludeBooks.length > 0) {
+      qs.set('excludeBooks', filters.excludeBooks.join(','));
+    }
+    if (filters?.includeTags && filters.includeTags.length > 0) {
+      qs.set('includeTags', filters.includeTags.join(','));
+    }
+    if (filters?.excludeTags && filters.excludeTags.length > 0) {
+      qs.set('excludeTags', filters.excludeTags.join(','));
+    }
+    if (filters?.limit) qs.set('limit', String(filters.limit));
+    const qstr = qs.toString();
+    return jsonRequest<{ items: Pf1eCatalogItem[] }>(
+      `/api/rules/pf1e/catalog/${encodeURIComponent(kind)}${qstr ? `?${qstr}` : ''}`
+    );
+  },
+
+  listCharacters: (scope?: 'campaign' | 'vault', sceneId?: number | null) => {
+    const qs = new URLSearchParams();
+    if (scope === 'vault') qs.set('scope', 'vault');
+    if (typeof sceneId === 'number' && sceneId > 0) {
+      qs.set('sceneId', String(sceneId));
+    }
+    const q = qs.toString();
+    return jsonRequest<{ characters: Pf1eCharacter[] }>(
+      `/api/characters${q ? `?${q}` : ''}`
+    );
+  },
+
+  linkCharacterToCampaign: (
+    characterId: number,
+    campaignId: number,
+    category: CharacterCategory = 'pc'
+  ) =>
+    jsonRequest<{ ok: boolean }>(`/api/characters/${characterId}/campaigns`, {
+      method: 'POST',
+      body: JSON.stringify({ campaignId, category }),
+    }),
+
+  unlinkCharacterFromCampaign: (characterId: number, campaignId: number) =>
+    jsonRequest<{ ok: boolean }>(
+      `/api/characters/${characterId}/campaigns/${campaignId}`,
+      { method: 'DELETE' }
+    ),
+
+  cloneCharacter: (
+    characterId: number,
+    payload: {
+      name: string;
+      category?: CharacterCategory;
+      campaignId?: number | null;
+    }
+  ) =>
+    jsonRequest<{ character: Pf1eCharacter }>(
+      `/api/characters/${characterId}/clone`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  importHeroLabFile: async (
+    file: File,
+    options?: {
+      category?: CharacterCategory;
+      campaignId?: number | null;
+      includeMinions?: boolean;
+    }
+  ): Promise<{ characters: Pf1eCharacter[]; importedCount: number }> => {
+    const qs = new URLSearchParams();
+    qs.set('filename', file.name);
+    if (options?.category) qs.set('category', options.category);
+    if (options?.campaignId) qs.set('campaignId', String(options.campaignId));
+    if (options?.includeMinions !== undefined) {
+      qs.set('includeMinions', String(options.includeMinions));
+    }
+    const res = await fetch(`/api/characters/import-herolab?${qs.toString()}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      credentials: 'same-origin',
+      body: file,
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      characters?: Pf1eCharacter[];
+      importedCount?: number;
+      error?: string;
+    };
+    if (!res.ok || !data.characters) {
+      throw new Error(data.error || `Hero Lab import failed (${res.status})`);
+    }
+    return {
+      characters: data.characters,
+      importedCount: data.importedCount ?? data.characters.length,
+    };
+  },
 
   getCharacter: (id: number) =>
     jsonRequest<{ character: Pf1eCharacter }>(`/api/characters/${id}`),
 
-  createCharacter: (payload: Partial<Pf1eCharacter>) =>
+  createCharacter: (
+    payload: Partial<Pf1eCharacter>,
+    sceneId?: number | null
+  ) =>
     jsonRequest<{ character: Pf1eCharacter }>('/api/characters', {
       method: 'POST',
-      body: JSON.stringify(payload),
+      body: JSON.stringify(
+        typeof sceneId === 'number' && sceneId > 0
+          ? { ...payload, sceneId }
+          : payload
+      ),
     }),
 
   updateCharacter: (id: number, payload: Partial<Pf1eCharacter>) =>
@@ -381,14 +505,18 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  deleteCharacter: (id: number) =>
-    jsonRequest<{ ok: boolean }>(`/api/characters/${id}`, {
+  deleteCharacter: (id: number, sceneId?: number | null) => {
+    const qs =
+      typeof sceneId === 'number' && sceneId > 0 ? `?sceneId=${sceneId}` : '';
+    return jsonRequest<{ ok: boolean }>(`/api/characters/${id}${qs}`, {
       method: 'DELETE',
-    }),
+    });
+  },
 
   uploadAvatar: async (file: File): Promise<{ url: string }> => {
     const res = await fetch('/api/avatars/upload', {
       method: 'POST',
+      credentials: 'same-origin',
       headers: {
         'Content-Type': file.type || 'application/octet-stream',
       },
@@ -400,13 +528,18 @@ export const api = {
 
   importBestiaryCharacter: (
     ruleId: number,
-    category: CharacterCategory = 'mob'
+    category: CharacterCategory = 'mob',
+    sceneId?: number | null
   ) =>
     jsonRequest<{ character: Pf1eCharacter }>(
       '/api/characters/import-bestiary',
       {
         method: 'POST',
-        body: JSON.stringify({ ruleId, category }),
+        body: JSON.stringify(
+          typeof sceneId === 'number' && sceneId > 0
+            ? { ruleId, category, sceneId }
+            : { ruleId, category }
+        ),
       }
     ),
 

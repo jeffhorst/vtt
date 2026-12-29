@@ -1,5 +1,6 @@
 import { api } from '../api';
 import {
+  beginAutomationTestFireHide,
   executeAutomationEffects,
   getAutomationRotationRad,
   isAutomationRevealedToPlayers,
@@ -16,6 +17,7 @@ import {
   automations,
   grid,
   lights,
+  mapObjects,
   paintObjects,
   runtime,
   tokens,
@@ -109,426 +111,6 @@ function makeEffectId(): string {
 }
 
 const AUTOMATION_TEMPLATES: AutomationTemplatePreset[] = [
-  {
-    key: 'pit-trap',
-    label: 'Pit Trap',
-    defaultShape: 'rect',
-    defaultRadiusFt: 5,
-    build: (id, shape) => ({
-      id,
-      name: 'Camouflaged Pit Trap',
-      enabled: true,
-      fired: false,
-      firingMode: 'one-shot',
-      visibility: 'gm-only',
-      color: '#ef4444',
-      shape,
-      trigger: {
-        type: 'touch',
-        touchMode: 'enter',
-        targetFilter: 'pcs',
-        interruptMovement: true,
-        check: {
-          enabled: true,
-          checkType: 'save:ref',
-          dc: 15,
-          rollMode: 'prompt',
-          revealOnSuccess: true,
-          disarmOnSuccess: false,
-          halfDamageOnSuccess: false,
-        },
-      },
-      effects: [
-        {
-          id: makeEffectId(),
-          kind: 'sfx',
-          sfxPreset: 'click',
-        },
-        {
-          id: makeEffectId(),
-          kind: 'chat-damage',
-          chatMessage: 'Leaps clear of the collapsing pit edge!',
-        },
-      ],
-      failEffects: [
-        {
-          id: makeEffectId(),
-          kind: 'sfx',
-          sfxPreset: 'stone-grind',
-        },
-        {
-          id: makeEffectId(),
-          kind: 'vfx',
-          vfxPreset: 'pit-collapse',
-          persistent: true,
-          durationMs: 2000,
-        },
-        {
-          id: makeEffectId(),
-          kind: 'camera-shake',
-          shakeIntensity: 7,
-          shakeDurationMs: 350,
-        },
-        {
-          id: makeEffectId(),
-          kind: 'chat-damage',
-          chatMessage: 'Plummets into a 20-ft spiked pit!',
-          damageDice: '2d6',
-          damageType: 'falling',
-          applyDamageToToken: true,
-        },
-      ],
-    }),
-  },
-  {
-    key: 'fireball-trap',
-    label: 'Fireball Trap',
-    defaultShape: 'circle',
-    defaultRadiusFt: 20,
-    build: (id, shape) => ({
-      id,
-      name: 'Fireball Rune Trap',
-      enabled: true,
-      fired: false,
-      firingMode: 'one-shot',
-      visibility: 'gm-only',
-      color: '#f97316',
-      shape,
-      trigger: {
-        type: 'touch',
-        touchMode: 'enter',
-        targetFilter: 'pcs',
-        interruptMovement: true,
-        check: {
-          enabled: true,
-          checkType: 'save:ref',
-          dc: 14,
-          rollMode: 'prompt',
-          revealOnSuccess: true,
-          disarmOnSuccess: false,
-          halfDamageOnSuccess: true,
-        },
-      },
-      effects: [
-        {
-          id: makeEffectId(),
-          kind: 'sfx',
-          sfxPreset: 'explosion',
-        },
-        {
-          id: makeEffectId(),
-          kind: 'vfx',
-          vfxPreset: 'fireball',
-          durationMs: 1800,
-        },
-        {
-          id: makeEffectId(),
-          kind: 'camera-shake',
-          shakeIntensity: 10,
-          shakeDurationMs: 420,
-        },
-        {
-          id: makeEffectId(),
-          kind: 'chat-damage',
-          chatMessage: 'Fireball rune detonates! (Reflex save succeeded — half damage)',
-          damageDice: '4d6',
-          damageType: 'fire',
-          applyDamageToToken: true,
-        },
-      ],
-      failEffects: [
-        {
-          id: makeEffectId(),
-          kind: 'sfx',
-          sfxPreset: 'explosion',
-        },
-        {
-          id: makeEffectId(),
-          kind: 'vfx',
-          vfxPreset: 'fireball',
-          durationMs: 1800,
-        },
-        {
-          id: makeEffectId(),
-          kind: 'camera-shake',
-          shakeIntensity: 12,
-          shakeDurationMs: 450,
-        },
-        {
-          id: makeEffectId(),
-          kind: 'chat-damage',
-          chatMessage: 'Caught full-force in the Fireball rune blast!',
-          damageDice: '4d6',
-          damageType: 'fire',
-          applyDamageToToken: true,
-        },
-      ],
-    }),
-  },
-  {
-    key: 'secret-door-spot',
-    label: 'Secret Spot',
-    defaultShape: 'circle',
-    defaultRadiusFt: 15,
-    build: (id, shape) => ({
-      id,
-      name: 'Secret Door Spotter',
-      enabled: true,
-      fired: false,
-      firingMode: 'one-shot',
-      visibility: 'gm-only',
-      color: '#c084fc',
-      shape,
-      trigger: {
-        type: 'proximity-los',
-        proximityFt: 15,
-        requireLos: true,
-        targetFilter: 'pcs',
-        check: {
-          enabled: true,
-          checkType: 'skill:Perception',
-          dc: 15,
-          rollMode: 'secret-gm',
-          revealOnSuccess: false,
-          disarmOnSuccess: true,
-        },
-      },
-      effects: [
-        {
-          id: makeEffectId(),
-          kind: 'sfx',
-          sfxPreset: 'magic-chime',
-        },
-        {
-          id: makeEffectId(),
-          kind: 'reveal-object',
-          objectType: 'secret-door',
-          objectAction: 'reveal',
-          targetObjectId: null,
-        },
-        {
-          id: makeEffectId(),
-          kind: 'chat-damage',
-          chatMessage: 'You notice a faint draft and hidden seam in the stonework!',
-        },
-      ],
-      failEffects: [],
-    }),
-  },
-  {
-    key: 'trapped-door',
-    label: 'Door Trap',
-    defaultShape: 'attached',
-    defaultRadiusFt: 5,
-    build: (id, shape) => ({
-      id,
-      name: 'Locked Scythe Door',
-      enabled: true,
-      fired: false,
-      firingMode: 'repeatable',
-      visibility: 'gm-only',
-      color: '#38bdf8',
-      shape,
-      trigger: {
-        type: 'door-interact',
-        blockDoorOpen: true,
-        check: {
-          enabled: true,
-          checkType: 'skill:Disable Device',
-          dc: 18,
-          rollMode: 'prompt',
-          revealOnSuccess: true,
-          disarmOnSuccess: true,
-        },
-      },
-      effects: [
-        {
-          id: makeEffectId(),
-          kind: 'sfx',
-          sfxPreset: 'click',
-        },
-        {
-          id: makeEffectId(),
-          kind: 'reveal-object',
-          objectType: 'door',
-          objectAction: 'open',
-          targetObjectId:
-            shape.kind === 'attached' && shape.targetType === 'door'
-              ? shape.targetId
-              : null,
-        },
-        {
-          id: makeEffectId(),
-          kind: 'chat-damage',
-          chatMessage: 'Lock picked and scythe mechanism disarmed!',
-        },
-      ],
-      failEffects: [
-        {
-          id: makeEffectId(),
-          kind: 'sfx',
-          sfxPreset: 'blade-slash',
-        },
-        {
-          id: makeEffectId(),
-          kind: 'vfx',
-          vfxPreset: 'dart-volley',
-          durationMs: 1100,
-        },
-        {
-          id: makeEffectId(),
-          kind: 'chat-damage',
-          chatMessage: 'A hidden scythe blade swings from the doorframe!',
-          damageDice: '1d8+2',
-          damageType: 'slashing',
-          applyDamageToToken: true,
-        },
-      ],
-    }),
-  },
-  {
-    key: 'handout',
-    label: 'Handout',
-    defaultShape: 'point',
-    defaultRadiusFt: 5,
-    build: (id, shape) => ({
-      id,
-      name: 'Ancient Journal Handout',
-      enabled: true,
-      fired: false,
-      firingMode: 'one-shot',
-      visibility: 'players',
-      color: '#facc15',
-      shape,
-      trigger: {
-        type: 'touch',
-        touchMode: 'enter',
-        targetFilter: 'pcs',
-        interruptMovement: false,
-      },
-      effects: [
-        {
-          id: makeEffectId(),
-          kind: 'sfx',
-          sfxPreset: 'magic-chime',
-        },
-        {
-          id: makeEffectId(),
-          kind: 'handout',
-          handoutTitle: 'Torn Journal Page',
-          handoutText:
-            'Beware the third flagstones beyond the altar — only those bearing the sunrod may pass unharmed.',
-          audience: 'all',
-        },
-      ],
-      failEffects: [],
-    }),
-  },
-  {
-    key: 'codex-lore',
-    label: 'Codex Entry',
-    defaultShape: 'point',
-    defaultRadiusFt: 5,
-    build: (id, shape) => ({
-      id,
-      name: 'Arcane Inscription (Codex)',
-      enabled: true,
-      fired: false,
-      firingMode: 'repeatable',
-      visibility: 'players',
-      color: '#34d399',
-      shape,
-      trigger: {
-        type: 'action-check',
-        check: {
-          enabled: true,
-          checkType: 'skill:Knowledge (arcana)',
-          dc: 12,
-          rollMode: 'prompt',
-        },
-      },
-      effects: [
-        {
-          id: makeEffectId(),
-          kind: 'sfx',
-          sfxPreset: 'magic-chime',
-        },
-        {
-          id: makeEffectId(),
-          kind: 'codex',
-          codexQuery: 'magic',
-          audience: 'all',
-        },
-      ],
-      failEffects: [
-        {
-          id: makeEffectId(),
-          kind: 'chat-damage',
-          chatMessage: 'The ancient runes remain indecipherable.',
-        },
-      ],
-    }),
-  },
-  {
-    key: 'turn-hazard',
-    label: 'Turn Hazard',
-    defaultShape: 'circle',
-    defaultRadiusFt: 10,
-    build: (id, shape) => ({
-      id,
-      name: 'Noxious Acid Vapor',
-      enabled: true,
-      fired: false,
-      firingMode: 'per-turn',
-      visibility: 'players',
-      color: '#22c55e',
-      shape,
-      trigger: {
-        type: 'combat-turn',
-        turnTiming: 'turn-start',
-        targetFilter: 'all',
-        check: {
-          enabled: true,
-          checkType: 'save:fort',
-          dc: 13,
-          rollMode: 'public-auto',
-          halfDamageOnSuccess: true,
-        },
-      },
-      effects: [
-        {
-          id: makeEffectId(),
-          kind: 'vfx',
-          vfxPreset: 'poison-cloud',
-          durationMs: 1600,
-        },
-        {
-          id: makeEffectId(),
-          kind: 'chat-damage',
-          chatMessage: 'Acid fumes sear lungs! (Fortitude save halved damage)',
-          damageDice: '1d6',
-          damageType: 'acid',
-          applyDamageToToken: true,
-        },
-      ],
-      failEffects: [
-        {
-          id: makeEffectId(),
-          kind: 'vfx',
-          vfxPreset: 'poison-cloud',
-          durationMs: 1600,
-        },
-        {
-          id: makeEffectId(),
-          kind: 'chat-damage',
-          chatMessage: 'Chokes on caustic acid vapor!',
-          damageDice: '1d6',
-          damageType: 'acid',
-          applyDamageToToken: true,
-        },
-      ],
-    }),
-  },
   {
     key: 'custom',
     label: '+ Custom',
@@ -645,15 +227,15 @@ export function populateAutomationsPanel(
     }
   });
 
-  // 2. Preset Templates Grid (click to place on map)
+  // 2. Place Automation Button
   const tplLabel = document.createElement('div');
   tplLabel.className = 'panel-label';
   tplLabel.style.marginBottom = '4px';
-  tplLabel.textContent = 'Place Automation (Presets)';
+  tplLabel.textContent = 'Place Automation';
 
   const tplGrid = document.createElement('div');
   tplGrid.style.display = 'grid';
-  tplGrid.style.gridTemplateColumns = 'repeat(2, 1fr)';
+  tplGrid.style.gridTemplateColumns = '1fr';
   tplGrid.style.gap = '4px';
   tplGrid.style.marginBottom = '8px';
 
@@ -682,56 +264,6 @@ export function populateAutomationsPanel(
     tplBtns.set(tpl.key, btn);
     tplGrid.appendChild(btn);
   }
-
-  // 3. Bulk All On / All Off / Reset All row
-  const bulkRow = document.createElement('div');
-  bulkRow.className = 'panel-row';
-  bulkRow.style.gap = '4px';
-  bulkRow.style.marginBottom = '6px';
-
-  const allOnBtn = document.createElement('button');
-  allOnBtn.type = 'button';
-  allOnBtn.className = 'mini-btn';
-  allOnBtn.style.flex = '1';
-  allOnBtn.textContent = 'All On';
-  allOnBtn.title = 'Turn all automations On';
-  allOnBtn.addEventListener('click', () => {
-    for (const a of automations) a.enabled = true;
-    syncAutomationsToServer();
-    syncUI();
-  });
-
-  const allOffBtn = document.createElement('button');
-  allOffBtn.type = 'button';
-  allOffBtn.className = 'mini-btn';
-  allOffBtn.style.flex = '1';
-  allOffBtn.textContent = 'All Off';
-  allOffBtn.title = 'Turn all automations Off';
-  allOffBtn.addEventListener('click', () => {
-    for (const a of automations) a.enabled = false;
-    syncAutomationsToServer();
-    syncUI();
-  });
-
-  const resetAllBtn = document.createElement('button');
-  resetAllBtn.type = 'button';
-  resetAllBtn.className = 'mini-btn';
-  resetAllBtn.style.flex = '1';
-  resetAllBtn.textContent = 'Reset All';
-  resetAllBtn.title = 'Re-arm all fired one-shot automations and clear persistent VFX';
-  resetAllBtn.addEventListener('click', () => {
-    for (const a of automations) {
-      a.fired = false;
-      a.disarmed = false;
-      a.spotted = false;
-      a.enabled = true;
-    }
-    activeVfx.length = 0;
-    syncAutomationsToServer();
-    syncUI();
-  });
-
-  bulkRow.append(allOnBtn, allOffBtn, resetAllBtn);
 
   const divider = document.createElement('hr');
   divider.className = 'paint-divider';
@@ -1016,7 +548,7 @@ export function populateAutomationsPanel(
       const delBtn = document.createElement('button');
       delBtn.type = 'button';
       delBtn.className = 'btn-danger-x';
-      delBtn.textContent = 'X';
+      delBtn.textContent = '✕';
       delBtn.title = 'Delete uploaded asset';
       delBtn.addEventListener('click', async () => {
         await api.deleteAutomationAsset(asset.id).catch(() => {});
@@ -1057,7 +589,6 @@ export function populateAutomationsPanel(
     radiusSlider,
     tplLabel,
     tplGrid,
-    bulkRow,
     divider,
     listEl,
     mediaDivider,
@@ -1242,6 +773,7 @@ export function populateAutomationsPanel(
           runtime.selectedTokenId !== null
             ? tokens.find((t) => t.id === runtime.selectedTokenId) ?? null
             : null;
+        beginAutomationTestFireHide(a);
         triggerAutomationNow(a, selTok);
         syncUI();
       });
@@ -1284,7 +816,7 @@ export function populateAutomationsPanel(
       const delBtn = document.createElement('button');
       delBtn.type = 'button';
       delBtn.className = 'btn-danger-x';
-      delBtn.textContent = 'X';
+      delBtn.textContent = '✕';
       delBtn.title = 'Delete automation';
       delBtn.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -1534,6 +1066,7 @@ function renderEditorContents(
       runtime.selectedTokenId !== null
         ? tokens.find((t) => t.id === runtime.selectedTokenId) ?? null
         : null;
+    beginAutomationTestFireHide(auto);
     triggerAutomationNow(auto, selTok);
     onChanged();
   });
@@ -2049,6 +1582,7 @@ function renderEditorContents(
           renderEffectsSection();
           onChanged();
         }, () => {
+          beginAutomationTestFireHide(auto, [eff]);
           executeAutomationEffects(auto, [eff], {
             triggeringToken:
               runtime.selectedTokenId !== null
@@ -2220,7 +1754,7 @@ function renderSingleEffectCard(
   const delBtn = document.createElement('button');
   delBtn.type = 'button';
   delBtn.className = 'btn-danger-x';
-  delBtn.textContent = 'X';
+  delBtn.textContent = '✕';
   delBtn.addEventListener('click', onDelete);
 
   topRow.append(badge, delayIn, spacer, testBtn, delBtn);
@@ -2528,7 +2062,8 @@ function renderSingleEffectCard(
     objTypeSel.innerHTML = `
       <option value="secret-door">Secret Door</option>
       <option value="door">Door</option>
-      <option value="paint">Paint / Map Object</option>
+      <option value="map-object">Map Object</option>
+      <option value="paint">Paint Object</option>
       <option value="token">NPC / Mob Token</option>
     `;
     objTypeSel.value = eff.objectType || 'secret-door';
@@ -2554,34 +2089,51 @@ function renderSingleEffectCard(
 
     const populateTargets = () => {
       const t = eff.objectType || 'secret-door';
+      const setOptions = (
+        sel: HTMLSelectElement,
+        opts: Array<{ value: string; label: string }>
+      ) => {
+        sel.replaceChildren();
+        for (const o of opts) {
+          const opt = document.createElement('option');
+          opt.value = o.value;
+          opt.textContent = o.label;
+          sel.appendChild(opt);
+        }
+      };
       if (t === 'door' || t === 'secret-door') {
         const list = walls.filter((w) => w.type === 'door');
-        targetSel.innerHTML =
-          `<option value="">Nearest Door in Zone</option>` +
-          list
-            .map(
-              (d, idx) =>
-                `<option value="${d.id}">${d.secret ? 'Secret Door' : 'Door'} #${idx + 1} (ID ${d.id})</option>`
-            )
-            .join('');
+        setOptions(targetSel, [
+          { value: '', label: 'Nearest Door in Zone' },
+          ...list.map((d, idx) => ({
+            value: String(d.id),
+            label: `${d.secret ? 'Secret Door' : 'Door'} #${idx + 1} (ID ${d.id})`,
+          })),
+        ]);
+      } else if (t === 'map-object') {
+        setOptions(targetSel, [
+          { value: '', label: 'Nearest Map Object in Zone' },
+          ...mapObjects.map((obj, idx) => ({
+            value: String(obj.id),
+            label: `${obj.name || `Object #${idx + 1}`} (${obj.mediaKind === 'video' ? 'Video' : 'Image'}${obj.hidden ? ', Hidden' : ''})`,
+          })),
+        ]);
       } else if (t === 'paint') {
-        targetSel.innerHTML =
-          `<option value="">All Paint Objects in Scene</option>` +
-          paintObjects
-            .map(
-              (p, idx) =>
-                `<option value="${p.id}">Paint ${p.type} #${idx + 1} (ID ${p.id})</option>`
-            )
-            .join('');
+        setOptions(targetSel, [
+          { value: '', label: 'All Paint Objects in Scene' },
+          ...paintObjects.map((p, idx) => ({
+            value: String(p.id),
+            label: `Paint ${p.type} #${idx + 1} (ID ${p.id})`,
+          })),
+        ]);
       } else {
-        targetSel.innerHTML =
-          `<option value="">All NPCs / Mobs in Zone</option>` +
-          tokens
-            .map(
-              (tok) =>
-                `<option value="${tok.id}">${tok.label} (ID ${tok.id})</option>`
-            )
-            .join('');
+        setOptions(targetSel, [
+          { value: '', label: 'All NPCs / Mobs in Zone' },
+          ...tokens.map((tok) => ({
+            value: String(tok.id),
+            label: `${tok.label} (ID ${tok.id})`,
+          })),
+        ]);
       }
       targetSel.value =
         eff.targetObjectId !== null && eff.targetObjectId !== undefined
@@ -2838,11 +2390,17 @@ function renderSingleEffectCard(
         subSel.style.display = 'none';
       } else {
         subSel.style.display = '';
-        subSel.innerHTML =
-          `<option value="">All Lights in Zone</option>` +
-          lights
-            .map((l) => `<option value="${l.id}">${l.name} (ID ${l.id})</option>`)
-            .join('');
+        subSel.replaceChildren();
+        const allOpt = document.createElement('option');
+        allOpt.value = '';
+        allOpt.textContent = 'All Lights in Zone';
+        subSel.appendChild(allOpt);
+        for (const l of lights) {
+          const opt = document.createElement('option');
+          opt.value = String(l.id);
+          opt.textContent = `${l.name} (ID ${l.id})`;
+          subSel.appendChild(opt);
+        }
         subSel.value =
           eff.targetLightId !== null && eff.targetLightId !== undefined
             ? String(eff.targetLightId)
@@ -2958,11 +2516,17 @@ function renderSingleEffectCard(
     targetSel.className = 'vtt-select';
     targetSel.style.flex = '1';
     const others = automations.filter((a) => a.id !== currentAutoId);
-    targetSel.innerHTML =
-      `<option value="">Select Target Automation...</option>` +
-      others
-        .map((a) => `<option value="${a.id}">${a.name}</option>`)
-        .join('');
+    targetSel.replaceChildren();
+    const defaultAutoOpt = document.createElement('option');
+    defaultAutoOpt.value = '';
+    defaultAutoOpt.textContent = 'Select Target Automation...';
+    targetSel.appendChild(defaultAutoOpt);
+    for (const a of others) {
+      const opt = document.createElement('option');
+      opt.value = String(a.id);
+      opt.textContent = a.name;
+      targetSel.appendChild(opt);
+    }
     targetSel.value =
       eff.chainAutomationId !== null && eff.chainAutomationId !== undefined
         ? String(eff.chainAutomationId)

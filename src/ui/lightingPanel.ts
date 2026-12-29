@@ -10,6 +10,7 @@ import {
 import { sendSyncAction } from '../sync';
 import type {
   AmbientLightLevel,
+  AmbientZoneShape,
   LightKind,
   LightPreset,
   TokenVisionSetting,
@@ -98,7 +99,8 @@ export interface LightingPanelController {
 
 export function populateLightingPanel(
   body: HTMLElement,
-  onStartPlaceLight?: () => void
+  onStartPlaceLight?: () => void,
+  onStartDrawAmbientZone?: () => void
 ): LightingPanelController {
   body.textContent = '';
 
@@ -365,13 +367,83 @@ export function populateLightingPanel(
     });
   });
 
-  // 4. Active Light Sources List
+  // 4. Ambient Zones (per-room rectangle/circle ambient override)
+  const zonesCard = document.createElement('div');
+  zonesCard.className = 'lobby-subcard';
+  zonesCard.style.padding = '6px';
+  zonesCard.style.gap = '6px';
+  zonesCard.style.marginBottom = '8px';
+
+  const zHeaderRow = document.createElement('div');
+  zHeaderRow.className = 'panel-row';
+  zHeaderRow.style.gap = '4px';
+  const zTitle = document.createElement('span');
+  zTitle.className = 'panel-label';
+  zTitle.textContent = 'Ambient Zone';
+  zTitle.style.flex = '1';
+
+  const zAmbientSelect = document.createElement('select');
+  zAmbientSelect.className = 'vtt-select';
+  zAmbientSelect.style.minWidth = '0';
+  zAmbientSelect.innerHTML = `
+    <option value="bright">Bright</option>
+    <option value="normal" selected>Normal</option>
+    <option value="dim">Dim</option>
+    <option value="darkness">Darkness</option>
+  `;
+  zHeaderRow.append(zTitle, zAmbientSelect);
+
+  const zBtnRow = document.createElement('div');
+  zBtnRow.className = 'panel-row';
+  zBtnRow.style.gap = '6px';
+
+  function beginAmbientZoneDraw(shape: AmbientZoneShape): void {
+    if (runtime.currentUser?.role !== 'gm') return;
+    runtime.pendingAmbientZone = {
+      shape,
+      ambient: zAmbientSelect.value as AmbientLightLevel,
+    };
+    onStartDrawAmbientZone?.();
+    syncUI();
+  }
+
+  const zRectBtn = document.createElement('button');
+  zRectBtn.type = 'button';
+  zRectBtn.className = 'mini-btn';
+  zRectBtn.style.flex = '1';
+  zRectBtn.textContent = '▭ Draw Rect';
+  zRectBtn.title = 'Click and drag a rectangle to set room ambient lighting';
+  zRectBtn.addEventListener('click', () => beginAmbientZoneDraw('rect'));
+
+  const zCircleBtn = document.createElement('button');
+  zCircleBtn.type = 'button';
+  zCircleBtn.className = 'mini-btn';
+  zCircleBtn.style.flex = '1';
+  zCircleBtn.textContent = '◯ Draw Circle';
+  zCircleBtn.title = 'Click and drag a circle to set room ambient lighting';
+  zCircleBtn.addEventListener('click', () => beginAmbientZoneDraw('circle'));
+
+  zAmbientSelect.addEventListener('change', () => {
+    if (runtime.pendingAmbientZone) {
+      runtime.pendingAmbientZone.ambient = zAmbientSelect.value as AmbientLightLevel;
+    }
+  });
+
+  zBtnRow.append(zRectBtn, zCircleBtn);
+
+  const zonesListEl = document.createElement('div');
+  zonesListEl.className = 'vtt-list';
+
+  zonesCard.append(zHeaderRow, zBtnRow, zonesListEl);
+
+  // 5. Active Light Sources List
   const listEl = document.createElement('div');
   listEl.className = 'vtt-list';
 
   body.append(
     headerGrid,
     divider,
+    zonesCard,
     presetsGrid,
     customForm,
     listEl
@@ -472,6 +544,124 @@ export function populateLightingPanel(
       );
     }
 
+    zRectBtn.classList.toggle(
+      'active',
+      runtime.activeTool === 'draw-ambient-zone' &&
+        runtime.pendingAmbientZone?.shape === 'rect'
+    );
+    zCircleBtn.classList.toggle(
+      'active',
+      runtime.activeTool === 'draw-ambient-zone' &&
+        runtime.pendingAmbientZone?.shape === 'circle'
+    );
+    zRectBtn.disabled = !isGm;
+    zCircleBtn.disabled = !isGm;
+    zAmbientSelect.disabled = !isGm;
+
+    zonesListEl.textContent = '';
+    for (const z of lighting.zones) {
+      const item = document.createElement('div');
+      item.className = 'vtt-list-item';
+      if (z.id === runtime.selectedAmbientZoneId) item.classList.add('active');
+      item.style.cursor = 'pointer';
+      item.addEventListener('click', (ev) => {
+        if ((ev.target as HTMLElement).closest('button, select')) return;
+        runtime.selectedAmbientZoneId = z.id;
+        runtime.selectedLightId = null;
+        runtime.selectedTokenId = null;
+        syncUI();
+        draw();
+      });
+
+      const info = document.createElement('span');
+      info.textContent = `${z.shape === 'circle' ? '◯' : '▭'} ${z.name}`;
+      info.style.flex = '1';
+      info.style.minWidth = '0';
+      info.style.overflow = 'hidden';
+      info.style.textOverflow = 'ellipsis';
+      info.style.whiteSpace = 'nowrap';
+
+      const actions = document.createElement('div');
+      actions.className = 'panel-row';
+      actions.style.gap = '4px';
+
+      const zLvl = document.createElement('select');
+      zLvl.className = 'vtt-select';
+      zLvl.style.width = '76px';
+      zLvl.style.padding = '2px 4px';
+      zLvl.style.fontSize = '11px';
+      zLvl.innerHTML = `
+        <option value="bright">Bright</option>
+        <option value="normal">Normal</option>
+        <option value="dim">Dim</option>
+        <option value="darkness">Dark</option>
+      `;
+      zLvl.value = z.ambient;
+      zLvl.disabled = !isGm;
+      zLvl.addEventListener('change', () => {
+        z.ambient = zLvl.value as AmbientLightLevel;
+        invalidateLosCache();
+        sendSyncAction({
+          action: 'lighting:update',
+          lighting: {
+            enabled: lighting.enabled,
+            ambient: lighting.ambient,
+            zones: lighting.zones,
+          },
+        });
+        draw();
+      });
+
+      const toggleBtn = document.createElement('button');
+      toggleBtn.type = 'button';
+      toggleBtn.className = 'mini-btn';
+      toggleBtn.textContent = z.enabled ? 'On' : 'Off';
+      toggleBtn.classList.toggle('active', z.enabled);
+      toggleBtn.disabled = !isGm;
+      toggleBtn.addEventListener('click', () => {
+        z.enabled = !z.enabled;
+        invalidateLosCache();
+        sendSyncAction({
+          action: 'lighting:update',
+          lighting: {
+            enabled: lighting.enabled,
+            ambient: lighting.ambient,
+            zones: lighting.zones,
+          },
+        });
+        syncUI();
+        draw();
+      });
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'btn-danger-x';
+      delBtn.textContent = '✕';
+      delBtn.disabled = !isGm;
+      delBtn.addEventListener('click', () => {
+        const idx = lighting.zones.indexOf(z);
+        if (idx !== -1) lighting.zones.splice(idx, 1);
+        if (runtime.selectedAmbientZoneId === z.id) {
+          runtime.selectedAmbientZoneId = null;
+        }
+        invalidateLosCache();
+        sendSyncAction({
+          action: 'lighting:update',
+          lighting: {
+            enabled: lighting.enabled,
+            ambient: lighting.ambient,
+            zones: lighting.zones,
+          },
+        });
+        syncUI();
+        draw();
+      });
+
+      actions.append(zLvl, toggleBtn, delBtn);
+      item.append(info, actions);
+      zonesListEl.appendChild(item);
+    }
+
     listEl.textContent = '';
     for (const l of lights) {
       const item = document.createElement('div');
@@ -525,7 +715,7 @@ export function populateLightingPanel(
       const delBtn = document.createElement('button');
       delBtn.type = 'button';
       delBtn.className = 'btn-danger-x';
-      delBtn.textContent = 'X';
+      delBtn.textContent = '✕';
       delBtn.addEventListener('click', () => {
         const idx = lights.indexOf(l);
         if (idx !== -1) lights.splice(idx, 1);

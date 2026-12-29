@@ -160,13 +160,18 @@ function parseAttacks(
     const critRangeMatch = dmgSpec.match(/\/(\d+)[–-]20/);
     const critMultMatch = dmgSpec.match(/\/[×x](\d+)/i);
 
+    const rawDice = diceMatch ? diceMatch[1].replace(/[–−]/g, '-') : '1d4';
+    // Statblock damage like "1d8+4" already includes the creature's STR modifier;
+    // leave damageAbility null when a flat bonus is baked in so calc.ts does not double-add STR.
+    const hasFlatBonus = /[+-]\d+$/.test(rawDice);
+
     results.push({
       id: `${kind}-${++idx}-${Date.now()}`,
       name: atkName,
       kind,
       attackAbility: kind === 'melee' ? 'str' : 'dex',
-      damageAbility: kind === 'melee' ? 'str' : null,
-      damageDice: diceMatch ? diceMatch[1].replace(/[–−]/g, '-') : '1d4',
+      damageAbility: kind === 'melee' && !hasFlatBonus ? 'str' : null,
+      damageDice: rawDice,
       critRange: critRangeMatch ? parseInt(critRangeMatch[1], 10) : 20,
       critMult: critMultMatch ? parseInt(critMultMatch[1], 10) : 2,
       damageType: 'slashing',
@@ -234,21 +239,27 @@ export function parseBestiaryToCharacter(params: {
         .filter(Boolean)
     : [];
 
+  const babMatch = blockText.match(/\bBase Atk\s+([+\-–−]\d+)/i);
+  const bab = babMatch ? Math.max(0, parseSignedInt(babMatch[1])) : 1;
+  const syntheticBaseSave = Math.floor(Math.max(1, bab) / 3);
+
   const fortMatch = blockText.match(/\bFort\s+([+\-–−]\d+)/i);
   const refMatch = blockText.match(/\bRef\s+([+\-–−]\d+)/i);
   const willMatch = blockText.match(/\bWill\s+([+\-–−]\d+)/i);
   const saveMisc = {
     fort: fortMatch
-      ? parseSignedInt(fortMatch[1]) - Math.floor((base.con - 10) / 2)
+      ? parseSignedInt(fortMatch[1]) - Math.floor((base.con - 10) / 2) - syntheticBaseSave
       : 0,
-    ref: refMatch ? parseSignedInt(refMatch[1]) - dexMod : 0,
+    ref: refMatch ? parseSignedInt(refMatch[1]) - dexMod - syntheticBaseSave : 0,
     will: willMatch
-      ? parseSignedInt(willMatch[1]) - Math.floor((base.wis - 10) / 2)
+      ? parseSignedInt(willMatch[1]) - Math.floor((base.wis - 10) / 2) - syntheticBaseSave
       : 0,
   };
 
+  const acLineMatch = blockText.match(/\bAC\s+\d+[^\n]*/i);
+  const acBreakdown = acLineMatch ? acLineMatch[0] : '';
   const acItems: Pf1eArmorEntry[] = [];
-  const acArmorMatch = blockText.match(/\(([+\-]\d+)\s+armor/i);
+  const acArmorMatch = acBreakdown.match(/([+\-–−]\d+)\s+armor\b/i);
   if (acArmorMatch) {
     acItems.push({
       id: `armor-${Date.now()}`,
@@ -261,7 +272,7 @@ export function parseBestiaryToCharacter(params: {
       equipped: true,
     });
   }
-  const acShieldMatch = blockText.match(/([+\-]\d+)\s+shield/i);
+  const acShieldMatch = acBreakdown.match(/([+\-–−]\d+)\s+shield\b/i);
   if (acShieldMatch) {
     acItems.push({
       id: `shield-${Date.now()}`,
@@ -274,7 +285,7 @@ export function parseBestiaryToCharacter(params: {
       equipped: true,
     });
   }
-  const acNatMatch = blockText.match(/([+\-]\d+)\s+natural/i);
+  const acNatMatch = acBreakdown.match(/([+\-–−]\d+)\s+natural\b/i);
   if (acNatMatch) {
     acItems.push({
       id: `nat-${Date.now()}`,
@@ -287,15 +298,38 @@ export function parseBestiaryToCharacter(params: {
       equipped: true,
     });
   }
+  const acDeflectMatch = acBreakdown.match(/([+\-–−]\d+)\s+deflection\b/i);
+  if (acDeflectMatch) {
+    acItems.push({
+      id: `deflect-${Date.now()}`,
+      name: 'Deflection',
+      kind: 'deflection',
+      acBonus: parseSignedInt(acDeflectMatch[1]),
+      maxDex: null,
+      armorCheckPenalty: 0,
+      arcaneSpellFailure: 0,
+      equipped: true,
+    });
+  }
+  const acDodgeMatch = acBreakdown.match(/([+\-–−]\d+)\s+dodge\b/i);
+  if (acDodgeMatch) {
+    acItems.push({
+      id: `dodge-${Date.now()}`,
+      name: 'Dodge',
+      kind: 'dodge',
+      acBonus: parseSignedInt(acDodgeMatch[1]),
+      maxDex: null,
+      armorCheckPenalty: 0,
+      arcaneSpellFailure: 0,
+      equipped: true,
+    });
+  }
 
   const attacks: Pf1eAttackEntry[] = [];
   const meleeLine = blockText.match(/\bMelee\s+([^\n]+)/i);
   if (meleeLine) attacks.push(...parseAttacks(meleeLine[1], 'melee'));
   const rangedLine = blockText.match(/\bRanged\s+([^\n]+)/i);
   if (rangedLine) attacks.push(...parseAttacks(rangedLine[1], 'ranged'));
-
-  const babMatch = blockText.match(/\bBase Atk\s+([+\-–−]\d+)/i);
-  const bab = babMatch ? Math.max(0, parseSignedInt(babMatch[1])) : 1;
 
   const feats: Pf1eFeatureEntry[] = [];
   const featsLine = blockText.match(/\bFeats\s+([^\n]+)/i);

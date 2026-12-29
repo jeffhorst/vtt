@@ -77,15 +77,21 @@ function foldPhase(
 export function detectGrid(
   img: HTMLImageElement | HTMLVideoElement
 ): GridDetectionResult | null {
-  const w =
+  const origW =
     img instanceof HTMLVideoElement
       ? img.videoWidth
       : img.naturalWidth || img.width;
-  const h =
+  const origH =
     img instanceof HTMLVideoElement
       ? img.videoHeight
       : img.naturalHeight || img.height;
-  if (w < 64 || h < 64) return null;
+  if (origW < 64 || origH < 64) return null;
+
+  // Cap analysis canvas to 2048px max dimension to avoid 256MB+ RGBA allocations on huge maps
+  const MAX_DIM = 2048;
+  const scale = Math.min(1, MAX_DIM / Math.max(origW, origH));
+  const w = Math.max(64, Math.round(origW * scale));
+  const h = Math.max(64, Math.round(origH * scale));
 
   const off = document.createElement('canvas');
   off.width = w;
@@ -93,8 +99,13 @@ export function detectGrid(
   const octx = off.getContext('2d', { willReadFrequently: true });
   if (!octx) return null;
 
-  octx.drawImage(img, 0, 0);
-  const data = octx.getImageData(0, 0, w, h).data;
+  let data: Uint8ClampedArray;
+  try {
+    octx.drawImage(img, 0, 0, w, h);
+    data = octx.getImageData(0, 0, w, h).data;
+  } catch {
+    return null;
+  }
 
   const colProfile = new Float64Array(w);
   const rowProfile = new Float64Array(h);
@@ -194,10 +205,11 @@ export function detectGrid(
     }
   }
 
+  const invScale = 1 / scale;
   return {
-    size: bestP,
-    offsetX: bestOffsetX,
-    offsetY: bestOffsetY,
+    size: Math.round(bestP * invScale * 100) / 100,
+    offsetX: Math.round(bestOffsetX * invScale * 100) / 100,
+    offsetY: Math.round(bestOffsetY * invScale * 100) / 100,
     confidence: maxScore,
   };
 }

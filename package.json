@@ -1,16 +1,23 @@
 {
   "name": "vtt",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "description": "Arena VTT — Pathfinder 1e Virtual Tabletop",
+  "engines": {
+    "node": ">=22.5.0"
+  },
   "scripts": {
     "start": "node scripts/start.mjs",
     "stop": "node scripts/stop.mjs",
+    "start:prod": "node dist-server/index.js",
     "dev": "vite",
     "server": "tsx watch server/index.ts",
-    "build": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit && vite build",
+    "build:server": "tsc -p tsconfig.server.build.json",
+    "build": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit && tsc -p tsconfig.server.build.json && vite build",
+    "test": "tsx --test tests/*.test.ts",
     "import:pf1e": "tsx scripts/import-pf1e.ts",
     "build:codex-tree": "tsx scripts/build-codex-tree.ts",
+    "enrich:pf1e": "tsx scripts/enrich-pf1e-codex.ts",
+    "audit:herolab": "tsx scripts/audit-herolab-codex-gaps.ts",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit"
   },

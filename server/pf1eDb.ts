@@ -9,6 +9,8 @@ export const PF1E_DB_PATH = path.join(DATA_DIR, 'pf1e.sqlite');
 export const pf1eDb = new DatabaseSync(PF1E_DB_PATH);
 
 pf1eDb.exec('PRAGMA journal_mode = WAL;');
+pf1eDb.exec('PRAGMA busy_timeout = 5000;');
+pf1eDb.exec('PRAGMA journal_size_limit = 33554432;');
 
 pf1eDb.exec(`
   CREATE TABLE IF NOT EXISTS pf1e_rules (
@@ -47,7 +49,8 @@ pf1eDb.exec(`
     VALUES ('delete', old.id, old.title, old.category, old.summary);
   END;
 
-  CREATE TRIGGER IF NOT EXISTS pf1e_rules_au AFTER UPDATE ON pf1e_rules BEGIN
+  DROP TRIGGER IF EXISTS pf1e_rules_au;
+  CREATE TRIGGER pf1e_rules_au AFTER UPDATE OF title, category, summary ON pf1e_rules BEGIN
     INSERT INTO pf1e_rules_fts(pf1e_rules_fts, rowid, title, category, summary)
     VALUES ('delete', old.id, old.title, old.category, old.summary);
     INSERT INTO pf1e_rules_fts(rowid, title, category, summary)
@@ -67,3 +70,34 @@ pf1eDb.exec(`
 
   CREATE INDEX IF NOT EXISTS idx_codex_parent ON pf1e_codex_nodes(parent_path, sort_order, label);
 `);
+
+function ensurePf1eColumn(table: string, col: string, ddl: string): void {
+  const cols = pf1eDb.prepare(`PRAGMA table_info(${table})`).all() as Array<{
+    name: string;
+  }>;
+  if (!cols.some((c) => c.name === col)) {
+    pf1eDb.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl};`);
+  }
+}
+
+ensurePf1eColumn('pf1e_rules', 'source_book', "TEXT NOT NULL DEFAULT ''");
+ensurePf1eColumn('pf1e_rules', 'publisher', "TEXT NOT NULL DEFAULT 'Paizo'");
+ensurePf1eColumn('pf1e_rules', 'tags_json', "TEXT NOT NULL DEFAULT '[]'");
+
+pf1eDb.exec(`
+  CREATE INDEX IF NOT EXISTS idx_pf1e_cat_pub ON pf1e_rules(category, publisher);
+  CREATE INDEX IF NOT EXISTS idx_pf1e_source_book ON pf1e_rules(source_book);
+`);
+
+export function closePf1eDb(): void {
+  try {
+    pf1eDb.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+  } catch {
+    // ignore checkpoint errors on shutdown
+  }
+  try {
+    pf1eDb.close();
+  } catch {
+    // ignore close errors
+  }
+}

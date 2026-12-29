@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { deleteBlobFile, writeBlobFile } from './blobStore.js';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -11,6 +12,8 @@ export const db = new DatabaseSync(DB_PATH);
 
 db.exec('PRAGMA journal_mode = WAL;');
 db.exec('PRAGMA foreign_keys = ON;');
+db.exec('PRAGMA busy_timeout = 5000;');
+db.exec('PRAGMA journal_size_limit = 33554432;');
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS users (
@@ -65,6 +68,7 @@ db.exec(`
     lighting_json TEXT NOT NULL DEFAULT '{"enabled":false,"ambient":"darkness"}',
     lights_json TEXT NOT NULL DEFAULT '[]',
     automations_json TEXT NOT NULL DEFAULT '[]',
+    map_objects_json TEXT NOT NULL DEFAULT '[]',
     is_active INTEGER NOT NULL DEFAULT 0,
     is_default INTEGER NOT NULL DEFAULT 0,
     version INTEGER NOT NULL DEFAULT 1,
@@ -92,6 +96,26 @@ db.exec(`
   );
 
   CREATE INDEX IF NOT EXISTS idx_characters_category ON characters(category);
+
+  CREATE TABLE IF NOT EXISTS campaign_characters (
+    campaign_id INTEGER NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+    character_id INTEGER NOT NULL REFERENCES characters(id) ON DELETE CASCADE,
+    category TEXT NOT NULL DEFAULT 'pc',
+    added_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    added_at TEXT NOT NULL,
+    PRIMARY KEY (campaign_id, character_id)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_campaign_characters_char ON campaign_characters(character_id);
+
+  CREATE TABLE IF NOT EXISTS scene_mobs (
+    scene_id INTEGER NOT NULL REFERENCES scenes(id) ON DELETE CASCADE,
+    character_id INTEGER NOT NULL REFERENCES characters(id) ON DELETE CASCADE,
+    added_at TEXT NOT NULL,
+    PRIMARY KEY (scene_id, character_id)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_scene_mobs_char ON scene_mobs(character_id);
 
   CREATE TABLE IF NOT EXISTS tokens (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -228,6 +252,12 @@ function migrateLegacySchema(): void {
   ensureColumn('sessions', 'campaign_id', 'INTEGER');
   ensureColumn('scenes', 'campaign_id', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumn('scenes', 'paint_blob', 'BLOB');
+ensureColumn('scenes', 'map_storage_path', 'TEXT');
+ensureColumn('scenes', 'fog_storage_path', 'TEXT');
+ensureColumn('scenes', 'paint_storage_path', 'TEXT');
+ensureColumn('maps', 'storage_path', 'TEXT');
+ensureColumn('maps', 'size_bytes', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('tokens', 'rotation', 'REAL DEFAULT 0');
   ensureColumn('scenes', 'paint_objects_json', "TEXT NOT NULL DEFAULT '[]'");
   ensureColumn(
     'scenes',
@@ -235,6 +265,11 @@ function migrateLegacySchema(): void {
     'TEXT NOT NULL DEFAULT \'{"enabled":false,"ambient":"darkness"}\''
   );
   ensureColumn('scenes', 'lights_json', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn(
+    'scenes',
+    'combat_json',
+    'TEXT NOT NULL DEFAULT \'{"started":false,"round":0,"activeKey":null,"entries":[]}\''
+  );
   ensureColumn('tokens', 'avatar_url', 'TEXT');
   ensureColumn('tokens', 'avatar_x', 'REAL');
   ensureColumn('tokens', 'avatar_y', 'REAL');
@@ -257,10 +292,26 @@ function migrateLegacySchema(): void {
   ensureColumn('tokens', 'hidden', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn('tokens', 'controlled_by_json', 'TEXT');
   ensureColumn('scenes', 'automations_json', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn('scenes', 'map_objects_json', "TEXT NOT NULL DEFAULT '[]'");
   ensureColumn('handouts', 'tags', "TEXT NOT NULL DEFAULT ''");
   ensureColumn('handouts', 'linked_map_id', 'INTEGER');
   ensureColumn('handouts', 'linked_automation_asset_id', 'INTEGER');
   ensureColumn('handouts', 'linked_avatar_file', 'TEXT');
+  ensureColumn('characters', 'source_format', "TEXT NOT NULL DEFAULT 'manual'");
+  ensureColumn('characters', 'parent_character_id', 'INTEGER');
+
+  // Backfill campaign_characters for existing campaigns/characters if empty
+  const ccCount = db
+    .prepare('SELECT COUNT(*) AS cnt FROM campaign_characters')
+    .get() as { cnt: number };
+  if (ccCount.cnt === 0) {
+    db.exec(`
+      INSERT OR IGNORE INTO campaign_characters (campaign_id, character_id, category, added_by, added_at)
+      SELECT c.id, ch.id, ch.category, ch.owner_id, ch.created_at
+      FROM campaigns c
+      CROSS JOIN characters ch
+    `);
+  }
 
   const mapCount = db
     .prepare('SELECT COUNT(*) AS cnt FROM maps')
@@ -444,8 +495,11 @@ function seedDefaults(): void {
     .prepare('SELECT COUNT(*) AS count FROM users')
     .get() as { count: number };
   if (userCount.count === 0) {
+    const initialPassword =
+      process.env.INITIAL_ADMIN_PASSWORD?.trim() ||
+      crypto.randomBytes(12).toString('base64url');
     const salt = crypto.randomBytes(16).toString('hex');
-    const derived = crypto.scryptSync('admin', salt, 64).toString('hex');
+    const derived = crypto.scryptSync(initialPassword, salt, 64).toString('hex');
     const passwordHash = `${salt}:${derived}`;
     const uRes = db
       .prepare(
@@ -454,6 +508,12 @@ function seedDefaults(): void {
       )
       .run('admin', 'Admin', passwordHash, now);
     const adminId = Number(uRes.lastInsertRowid);
+
+    if (!process.env.INITIAL_ADMIN_PASSWORD?.trim()) {
+      console.log(
+        `[Arena VTT] Created initial admin account: username="admin" password="${initialPassword}" (set INITIAL_ADMIN_PASSWORD to override)`
+      );
+    }
 
     db.prepare(
       `INSERT OR IGNORE INTO campaign_members (campaign_id, user_id, role, status, joined_at)
@@ -464,4 +524,159 @@ function seedDefaults(): void {
   seedCampaignDefaults(defaultCampaignId);
 }
 
+function migrateBlobsToDisk(): void {
+  let migrated = 0;
+
+  // 1. Migrate maps.blob -> data/blobs/
+  const mapIds = db
+    .prepare(
+      `SELECT id FROM maps WHERE storage_path IS NULL AND LENGTH(blob) > 0`
+    )
+    .all() as Array<{ id: number }>;
+
+  const selectMapBlob = db.prepare('SELECT id, mime, blob FROM maps WHERE id = ?');
+  const updateMapPath = db.prepare(
+    `UPDATE maps SET storage_path = ?, size_bytes = ?, blob = zeroblob(0) WHERE id = ?`
+  );
+
+  for (const { id } of mapIds) {
+    const row = selectMapBlob.get(id) as
+      | { id: number; mime: string; blob: Uint8Array }
+      | undefined;
+    if (!row || !row.blob || row.blob.byteLength === 0) continue;
+    const fileName = writeBlobFile(`map-${row.id}`, row.mime || 'image/png', row.blob);
+    updateMapPath.run(fileName, row.blob.byteLength, row.id);
+    migrated++;
+  }
+
+  // 2. Migrate scenes.{map_blob, fog_blob, paint_blob} -> data/blobs/
+  const sceneIds = db
+    .prepare(
+      `SELECT id, map_id, map_mime,
+              (map_blob IS NOT NULL AND map_storage_path IS NULL) AS need_map,
+              (fog_blob IS NOT NULL AND fog_storage_path IS NULL) AS need_fog,
+              (paint_blob IS NOT NULL AND paint_storage_path IS NULL) AS need_paint
+       FROM scenes
+       WHERE (map_blob IS NOT NULL AND map_storage_path IS NULL)
+          OR (fog_blob IS NOT NULL AND fog_storage_path IS NULL)
+          OR (paint_blob IS NOT NULL AND paint_storage_path IS NULL)`
+    )
+    .all() as Array<{
+    id: number;
+    map_id: number | null;
+    map_mime: string | null;
+    need_map: number;
+    need_fog: number;
+    need_paint: number;
+  }>;
+
+  const getMapPath = db.prepare('SELECT storage_path FROM maps WHERE id = ?');
+
+  for (const s of sceneIds) {
+    if (s.need_map) {
+      let mapPath: string | null = null;
+      if (s.map_id) {
+        const m = getMapPath.get(s.map_id) as { storage_path: string | null } | undefined;
+        if (m?.storage_path) mapPath = m.storage_path;
+      }
+      if (!mapPath) {
+        const row = db
+          .prepare('SELECT map_blob FROM scenes WHERE id = ?')
+          .get(s.id) as { map_blob: Uint8Array | null } | undefined;
+        if (row?.map_blob && row.map_blob.byteLength > 0) {
+          mapPath = writeBlobFile(
+            `scene-map-${s.id}`,
+            s.map_mime || 'image/png',
+            row.map_blob
+          );
+        }
+      }
+      if (mapPath) {
+        db.prepare(
+          'UPDATE scenes SET map_storage_path = ?, map_blob = NULL WHERE id = ?'
+        ).run(mapPath, s.id);
+        migrated++;
+      }
+    }
+
+    if (s.need_fog) {
+      const row = db
+        .prepare('SELECT fog_blob FROM scenes WHERE id = ?')
+        .get(s.id) as { fog_blob: Uint8Array | null } | undefined;
+      if (row?.fog_blob && row.fog_blob.byteLength > 0) {
+        const fogPath = writeBlobFile(`scene-fog-${s.id}`, 'image/png', row.fog_blob);
+        db.prepare(
+          'UPDATE scenes SET fog_storage_path = ?, fog_blob = NULL WHERE id = ?'
+        ).run(fogPath, s.id);
+        migrated++;
+      }
+    }
+
+    if (s.need_paint) {
+      const row = db
+        .prepare('SELECT paint_blob FROM scenes WHERE id = ?')
+        .get(s.id) as { paint_blob: Uint8Array | null } | undefined;
+      if (row?.paint_blob && row.paint_blob.byteLength > 0) {
+        const paintPath = writeBlobFile(
+          `scene-paint-${s.id}`,
+          'image/png',
+          row.paint_blob
+        );
+        db.prepare(
+          'UPDATE scenes SET paint_storage_path = ?, paint_blob = NULL WHERE id = ?'
+        ).run(paintPath, s.id);
+        migrated++;
+      }
+    }
+  }
+
+  if (migrated > 0) {
+    console.log(`[Arena VTT] Migrated ${migrated} scene/map blob(s) to data/blobs/; checkpointing WAL...`);
+    try {
+      db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+      // Only run synchronous VACUUM when DB is modest to avoid exceeding startup timeouts
+      const dbSizeBytes = fs.existsSync(DB_PATH) ? fs.statSync(DB_PATH).size : 0;
+      if (dbSizeBytes < 100 * 1024 * 1024) {
+        db.exec('VACUUM;');
+        db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+      } else {
+        console.log('[Arena VTT] Run `VACUUM;` offline if you wish to reclaim freed pages from vtt.sqlite.');
+      }
+    } catch (err) {
+      console.warn('[Arena VTT] Post-migration SQLite checkpoint warning:', err);
+    }
+  }
+}
+
+export function deleteBlobIfUnreferenced(storagePath: string | null | undefined): void {
+  if (!storagePath) return;
+  const inMaps = db
+    .prepare('SELECT 1 FROM maps WHERE storage_path = ? LIMIT 1')
+    .get(storagePath);
+  if (inMaps) return;
+  const inScenes = db
+    .prepare(
+      `SELECT 1 FROM scenes
+       WHERE map_storage_path = ? OR fog_storage_path = ? OR paint_storage_path = ?
+       LIMIT 1`
+    )
+    .get(storagePath, storagePath, storagePath);
+  if (inScenes) return;
+  deleteBlobFile(storagePath);
+}
+
+export function closeMainDb(): void {
+  try {
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+  } catch {
+    // ignore checkpoint errors on shutdown
+  }
+  try {
+    db.close();
+  } catch {
+    // ignore close errors
+  }
+}
+
 seedDefaults();
+migrateBlobsToDisk();

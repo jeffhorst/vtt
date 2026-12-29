@@ -2,6 +2,11 @@ export type ToolMode =
   | 'select'
   | 'pan'
   | 'ruler'
+  | 'aoe-cone'
+  | 'aoe-radius'
+  | 'aoe-line'
+  | 'aoe-cube'
+  | 'ping'
   | 'fog'
   | 'paint'
   | 'los-wall'
@@ -9,10 +14,14 @@ export type ToolMode =
   | 'los-secret-door'
   | 'los-erase'
   | 'place-light'
-  | 'place-automation';
+  | 'draw-ambient-zone'
+  | 'place-automation'
+  | 'place-object';
 
 export type PaintToolMode =
   | 'brush'
+  | 'fill'
+  | 'erase'
   | 'text'
   | 'line'
   | 'rect'
@@ -136,6 +145,22 @@ export interface WallSnapIndicator {
   kind: 'endpoint' | 'segment';
 }
 
+export interface MapObject {
+  id: number;
+  name: string;
+  assetUrl: string;
+  mediaKind: 'image' | 'video';
+  handoutId?: number | null;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  rotation: number;
+  opacity?: number;
+  hidden?: boolean;
+  locked?: boolean;
+}
+
 export interface Token {
   id: number;
   ownerId?: number | null;
@@ -210,10 +235,39 @@ export interface LightSource {
   color: string;
 }
 
+export type AmbientZoneShape = 'rect' | 'circle';
+
+export interface AmbientZone {
+  id: number;
+  name: string;
+  shape: AmbientZoneShape;
+  ambient: AmbientLightLevel;
+  enabled: boolean;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface PendingAmbientZone {
+  shape: AmbientZoneShape;
+  ambient: AmbientLightLevel;
+}
+
+export interface DraftAmbientZone {
+  shape: AmbientZoneShape;
+  ambient: AmbientLightLevel;
+  startX: number;
+  startY: number;
+  curX: number;
+  curY: number;
+}
+
 export interface LightingState {
   enabled: boolean;
   ambient: AmbientLightLevel;
   visionMode: VisionMode;
+  zones: AmbientZone[];
 }
 
 export interface LosState {
@@ -266,10 +320,15 @@ export interface FloatingWindowOptions {
   rotatable?: boolean;
   collapsible?: boolean;
   closable?: boolean;
+  pinnable?: boolean;
   defaultCollapsed?: boolean;
+  defaultPinned?: boolean;
   storageKey?: string;
   onClose?: () => void;
+  onPinChange?: (pinned: boolean) => void;
+  onMove?: (x: number, y: number) => void;
   resizable?: boolean | 'horizontal';
+  dynamicExpand?: boolean;
 }
 
 export interface FloatingWindowState {
@@ -279,8 +338,10 @@ export interface FloatingWindowState {
   h: number | 'auto';
   rotation: number;
   collapsed: boolean;
+  pinned: boolean;
   activeTab: string | null;
   open: boolean;
+  expandDirection?: 'up' | 'down';
 }
 
 export interface FloatingWindowInstance {
@@ -289,7 +350,8 @@ export interface FloatingWindowInstance {
   tabPanes: Record<string, HTMLDivElement>;
   state: FloatingWindowState;
   render: () => void;
-  setOpen: (open: boolean) => void;
+  setOpen: (open: boolean, force?: boolean) => void;
+  setPinned: (pinned: boolean) => void;
   setTabVisible?: (tabName: string, visible: boolean) => void;
 }
 
@@ -375,6 +437,25 @@ export interface SceneSummary {
   hasMap: boolean;
 }
 
+export interface SyncedCombatEntry {
+  key: string;
+  label: string;
+  tokenIds: number[];
+  characterId?: number | null;
+  init: number | null;
+  hp?: number | null;
+  maxHp?: number | null;
+  conditions?: string[];
+  hidden?: boolean;
+}
+
+export interface SyncedCombatState {
+  started: boolean;
+  round: number;
+  activeKey: string | null;
+  entries: SyncedCombatEntry[];
+}
+
 export interface SceneData {
   id: number;
   name: string;
@@ -396,9 +477,15 @@ export interface SceneData {
   tokens: Token[];
   walls: WallSegment[];
   paintObjects?: PaintObject[];
-  lighting?: { enabled: boolean; ambient: AmbientLightLevel };
+  lighting?: {
+    enabled: boolean;
+    ambient: AmbientLightLevel;
+    zones?: AmbientZone[];
+  };
   lights?: LightSource[];
   automations?: SceneAutomation[];
+  mapObjects?: MapObject[];
+  combat?: SyncedCombatState;
 }
 
 export type AutomationShapeKind =
@@ -524,7 +611,7 @@ export interface AutomationEffect {
   audioUrl?: string;
   volume?: number;
   // Reveal / Mutate Object
-  objectType?: 'door' | 'secret-door' | 'paint' | 'token';
+  objectType?: 'door' | 'secret-door' | 'paint' | 'token' | 'map-object';
   targetObjectId?: number | null;
   objectAction?: 'reveal' | 'hide' | 'toggle' | 'open' | 'close';
   // Handout
@@ -749,6 +836,8 @@ export interface Pf1eArmorEntry {
   weight?: number;
   properties?: string;
   equipped: boolean;
+  ruleId?: number | null;
+  summary?: string;
 }
 
 export interface Pf1eSpellEntry {
@@ -767,11 +856,62 @@ export interface Pf1eSpellEntry {
 export interface Pf1eFeatureEntry {
   id: string;
   name: string;
-  kind: 'feat' | 'trait' | 'special' | 'gear';
+  kind: 'feat' | 'trait' | 'special' | 'racial' | 'template' | 'faction' | 'gear';
   ruleId?: number | null;
   summary?: string;
   quantity?: number;
   weight?: number;
+}
+
+export interface Pf1eCreationRulesConfig {
+  abilityMethod: 'point-buy' | 'standard-array' | 'roll-4d6' | 'manual';
+  pointBuyBudget: number;
+  hpMethod: 'max' | 'average' | 'half-plus-one' | 'max-first-min-5' | 'manual';
+  hpRolls?: number[];
+  startingLevel: number;
+  startingGold: number;
+  maxTraits: number;
+  publishers: string[];
+  includeBooks: string[];
+  excludeBooks: string[];
+  excludeTags: string[];
+}
+
+export interface Pf1eGmOverrides {
+  hpMax?: number | null;
+  ac?: number | null;
+  touchAc?: number | null;
+  flatFootedAc?: number | null;
+  bab?: number | null;
+  cmb?: number | null;
+  cmd?: number | null;
+  fort?: number | null;
+  ref?: number | null;
+  will?: number | null;
+  initiative?: number | null;
+  speedFt?: number | null;
+  ignorePrereqs?: boolean;
+  note?: string;
+}
+
+export interface Pf1eCatalogItem {
+  id: number;
+  slug: string;
+  title: string;
+  category: string;
+  subcategory: string;
+  summary: string;
+  sourceBook: string;
+  publisher: string;
+  tags: string[];
+  structured: Record<string, unknown>;
+}
+
+export interface Pf1eCatalogSources {
+  sourceBooks: Array<{ name: string; count: number }>;
+  publishers: Array<{ name: string; count: number }>;
+  kinds: Array<{ name: string; count: number }>;
+  tags: Array<{ name: string; count: number }>;
 }
 
 export interface Pf1eRuleToggles {
@@ -828,11 +968,16 @@ export interface Pf1eCharacter {
   acItems: Pf1eArmorEntry[];
   feats: Pf1eFeatureEntry[];
   traits: Pf1eFeatureEntry[];
+  racialAbilities?: Pf1eFeatureEntry[];
+  templateAbilities?: Pf1eFeatureEntry[];
+  factionAbilities?: Pf1eFeatureEntry[];
   specialAbilities: Pf1eFeatureEntry[];
   spells: Pf1eSpellEntry[];
   gear: Pf1eFeatureEntry[];
   notes: string;
   ruleToggles?: Partial<Pf1eRuleToggles>;
+  creationRules?: Pf1eCreationRulesConfig;
+  gmOverrides?: Pf1eGmOverrides;
   typedMods?: Pf1eTypedMod[];
   sectionNotes?: Record<string, string>;
   bio?: {
@@ -864,6 +1009,11 @@ export interface Pf1eCharacter {
   };
   createdAt: string;
   updatedAt: string;
+  campaigns?: Array<{
+    campaignId: number;
+    campaignName: string;
+    category: CharacterCategory;
+  }>;
 }
 
 export interface Pf1eCodexNode {
@@ -889,6 +1039,33 @@ export interface AutomationAsset {
   externalUrl: string | null;
   sizeBytes: number;
   createdAt: string;
+}
+
+export type SpellTemplateKind = 'cone' | 'radius' | 'line' | 'cube';
+
+export interface SpellTemplate {
+  id: number;
+  kind: SpellTemplateKind;
+  x: number;
+  y: number;
+  sizeFt: number;
+  angleRad: number;
+  color: string;
+  opacity?: number;
+  clipWalls?: boolean;
+  attachedTokenId?: number | null;
+  roundsRemaining?: number | null;
+  ownerId: number | null;
+}
+
+export interface MapPing {
+  id: number;
+  x: number;
+  y: number;
+  color: string;
+  label: string;
+  createdAt: number;
+  durationMs: number;
 }
 
 export type HandoutFileKind =
@@ -924,6 +1101,11 @@ export interface HandoutItem {
   linkedAvatarFile?: string | null;
   createdAt: string;
   updatedAt: string;
+  campaigns?: Array<{
+    campaignId: number;
+    campaignName: string;
+    category: CharacterCategory;
+  }>;
 }
 
 

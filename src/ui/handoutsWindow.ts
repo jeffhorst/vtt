@@ -21,6 +21,7 @@ export interface HandoutsController {
     }
   ) => Promise<void>;
   closeLaunchedHandout: (handoutId: number) => void;
+  closeAllLaunchedHandouts: () => void;
   getHandoutById: (id: number) => HandoutItem | undefined;
   getAllItems: () => HandoutItem[];
 }
@@ -64,11 +65,19 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function isSafeHandoutUrl(rawUrl: string): boolean {
+  const clean = rawUrl.trim();
+  if (!clean) return false;
+  if (clean.startsWith('/') && !clean.startsWith('//')) return true;
+  return /^https?:\/\//i.test(clean);
+}
+
 /**
  * Converts Google Docs / Sheets / Slides / Drive share URLs into clean embeddable /preview URLs.
  */
 function toEmbeddableUrl(rawUrl: string): string {
   const clean = rawUrl.trim();
+  if (!isSafeHandoutUrl(clean)) return 'about:blank';
   try {
     const u = new URL(clean);
     const host = u.hostname.toLowerCase();
@@ -169,6 +178,7 @@ export function createHandoutsWindow(callbacks?: {
   let viewMode: 'list' | 'grid' = 'list';
   let autoShareOnDrop = true;
   let editingItemId: number | null = null;
+  let renamingItemId: number | null = null;
   let previewAudioEl: HTMLAudioElement | null = null;
   let previewAudioItemId: number | null = null;
   const selectedIds = new Set<number>();
@@ -1553,6 +1563,66 @@ export function createHandoutsWindow(callbacks?: {
     renderSubtree(null, 1);
   }
 
+  function createInlineRenameInput(item: HandoutItem): HTMLInputElement {
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'vtt-input';
+    input.value = item.name;
+    input.style.padding = '2px 6px';
+    input.style.fontSize = '12px';
+    input.style.width = '100%';
+    input.style.minWidth = '0';
+    let finished = false;
+    const cancel = () => {
+      if (finished) return;
+      finished = true;
+      renamingItemId = null;
+      renderExplorer();
+    };
+    const commit = async () => {
+      if (finished) return;
+      finished = true;
+      const next = input.value.trim();
+      renamingItemId = null;
+      if (!next || next === item.name) {
+        renderExplorer();
+        return;
+      }
+      try {
+        await api.updateHandout(item.id, { name: next });
+        setStatus(`Renamed to "${next}"`);
+        await refresh();
+      } catch (err) {
+        setStatus(
+          err instanceof Error ? err.message : 'Failed to rename entry',
+          true
+        );
+        renderExplorer();
+      }
+    };
+    input.addEventListener('click', (e) => e.stopPropagation());
+    input.addEventListener('dblclick', (e) => e.stopPropagation());
+    input.addEventListener('pointerdown', (e) => e.stopPropagation());
+    input.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        void commit();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        cancel();
+      }
+    });
+    input.addEventListener('blur', () => {
+      void commit();
+    });
+    requestAnimationFrame(() => {
+      input.focus();
+      input.select();
+    });
+    return input;
+  }
+
   function buildItemActionButtons(
     item: HandoutItem,
     isGm: boolean
@@ -1652,6 +1722,21 @@ export function createHandoutsWindow(callbacks?: {
         actions.appendChild(pushBtn);
       }
 
+      // Quick Inline Rename button
+      const renameBtn = document.createElement('button');
+      renameBtn.type = 'button';
+      renameBtn.className = `mini-btn mini-btn-xs ${
+        renamingItemId === item.id ? 'active' : ''
+      }`;
+      renameBtn.textContent = 'Rename';
+      renameBtn.title = 'Rename this entry inline';
+      renameBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        renamingItemId = renamingItemId === item.id ? null : item.id;
+        renderExplorer();
+      });
+      actions.appendChild(renameBtn);
+
       // Full Edit Drawer button
       const editBtn = document.createElement('button');
       editBtn.type = 'button';
@@ -1727,14 +1812,16 @@ export function createHandoutsWindow(callbacks?: {
       const curFolder = byId.get(currentFolderId);
       const upRow = document.createElement('div');
       upRow.className = 'handouts-item-row handouts-up-row';
-      upRow.innerHTML = `
-        <span class="handouts-item-icon">⬆</span>
-        <span class="handouts-item-name">.. (Up to ${
-          curFolder?.parentId
-            ? byId.get(curFolder.parentId)?.name ?? 'Root'
-            : 'Root'
-        })</span>
-      `;
+      const upIcon = document.createElement('span');
+      upIcon.className = 'handouts-item-icon';
+      upIcon.textContent = '⬆';
+      const upName = document.createElement('span');
+      upName.className = 'handouts-item-name';
+      const parentLabel = curFolder?.parentId
+        ? byId.get(curFolder.parentId)?.name ?? 'Root'
+        : 'Root';
+      upName.textContent = `.. (Up to ${parentLabel})`;
+      upRow.append(upIcon, upName);
       upRow.addEventListener('click', () => {
         currentFolderId = curFolder?.parentId ?? null;
         renderExplorer();
@@ -1904,11 +1991,23 @@ export function createHandoutsWindow(callbacks?: {
 
         const infoRow = document.createElement('div');
         infoRow.className = 'journal-grid-info';
-        const titleEl = document.createElement('div');
-        titleEl.className = 'handouts-item-name u-truncate';
-        titleEl.textContent = item.name;
-        titleEl.title = item.name;
-        infoRow.appendChild(titleEl);
+        if (isGm && renamingItemId === item.id) {
+          infoRow.appendChild(createInlineRenameInput(item));
+        } else {
+          const titleEl = document.createElement('div');
+          titleEl.className = 'handouts-item-name u-truncate';
+          titleEl.textContent = item.name;
+          titleEl.title = isGm ? `${item.name} (click to rename)` : item.name;
+          if (isGm) {
+            titleEl.style.cursor = 'text';
+            titleEl.addEventListener('click', (e) => {
+              e.stopPropagation();
+              renamingItemId = item.id;
+              renderExplorer();
+            });
+          }
+          infoRow.appendChild(titleEl);
+        }
 
         const subParts: string[] = [];
         if (item.parentId !== null && (searchQuery || categoryFilter !== 'all')) {
@@ -1991,9 +2090,23 @@ export function createHandoutsWindow(callbacks?: {
       const nameWrap = document.createElement('div');
       nameWrap.className = 'handouts-item-title-col';
 
-      const nameEl = document.createElement('span');
-      nameEl.className = 'handouts-item-name u-truncate';
-      nameEl.textContent = item.name;
+      if (isGm && renamingItemId === item.id) {
+        nameWrap.appendChild(createInlineRenameInput(item));
+      } else {
+        const nameEl = document.createElement('span');
+        nameEl.className = 'handouts-item-name u-truncate';
+        nameEl.textContent = item.name;
+        if (isGm && item.nodeType === 'file') {
+          nameEl.title = `${item.name} (click to rename)`;
+          nameEl.style.cursor = 'text';
+          nameEl.addEventListener('click', (e) => {
+            e.stopPropagation();
+            renamingItemId = item.id;
+            renderExplorer();
+          });
+        }
+        nameWrap.appendChild(nameEl);
+      }
 
       const subParts: string[] = [];
       if (
@@ -2015,7 +2128,6 @@ export function createHandoutsWindow(callbacks?: {
         subParts.push(`#${item.tags}`);
       }
 
-      nameWrap.appendChild(nameEl);
       if (subParts.length > 0) {
         const subEl = document.createElement('span');
         subEl.className = 'handouts-item-sub';
@@ -2137,6 +2249,47 @@ export function createHandoutsWindow(callbacks?: {
       kindBadge.style.color = meta.color;
       kindBadge.textContent = meta.badge;
       leftInfo.appendChild(kindBadge);
+
+      if (isGm) {
+        const renameIn = document.createElement('input');
+        renameIn.type = 'text';
+        renameIn.className = 'vtt-input';
+        renameIn.value = currentItem.name;
+        renameIn.title = 'Rename asset';
+        renameIn.style.width = '160px';
+        renameIn.style.padding = '2px 6px';
+        renameIn.style.fontSize = '12px';
+        const commitViewerRename = async () => {
+          const next = renameIn.value.trim();
+          if (!next) {
+            renameIn.value = currentItem.name;
+            return;
+          }
+          if (next === currentItem.name) return;
+          try {
+            const { handout } = await api.updateHandout(currentItem.id, {
+              name: next,
+            });
+            currentItem = handout;
+            const winTitle = viewerWin.win.querySelector('.floating-win-title');
+            if (winTitle) winTitle.textContent = `⠿ ${currentItem.name}`;
+            await refresh();
+          } catch {
+            renameIn.value = currentItem.name;
+          }
+        };
+        renameIn.addEventListener('change', () => void commitViewerRename());
+        renameIn.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') {
+            void commitViewerRename();
+            renameIn.blur();
+          } else if (e.key === 'Escape') {
+            renameIn.value = currentItem.name;
+            renameIn.blur();
+          }
+        });
+        leftInfo.appendChild(renameIn);
+      }
 
       if (currentItem.sizeBytes > 0) {
         const sz = document.createElement('span');
@@ -2395,15 +2548,25 @@ export function createHandoutsWindow(callbacks?: {
         currentItem.fileKind === 'url'
       ) {
         const rawSrc = currentItem.fileUrl || currentItem.externalUrl || '';
-        const embedSrc =
-          currentItem.fileUrl ? currentItem.fileUrl : toEmbeddableUrl(rawSrc);
+        const isLocalUpload = Boolean(currentItem.fileUrl);
+        const embedSrc = isLocalUpload
+          ? isSafeHandoutUrl(currentItem.fileUrl!)
+            ? currentItem.fileUrl!
+            : 'about:blank'
+          : toEmbeddableUrl(rawSrc);
 
         const iframe = document.createElement('iframe');
         iframe.src = embedSrc;
         iframe.className = 'handout-iframe-el';
         iframe.setAttribute(
+          'sandbox',
+          isLocalUpload
+            ? 'allow-scripts allow-forms allow-popups'
+            : 'allow-scripts allow-same-origin allow-forms allow-popups allow-presentation'
+        );
+        iframe.setAttribute(
           'allow',
-          'autoplay; fullscreen; clipboard-write; encrypted-media'
+          'autoplay; fullscreen; encrypted-media'
         );
         stage.appendChild(iframe);
       } else if (currentItem.fileKind === 'log') {
@@ -2713,7 +2876,13 @@ export function createHandoutsWindow(callbacks?: {
           viewerWin.body
             .querySelectorAll<HTMLMediaElement>('video, audio')
             .forEach((m) => m.pause());
+          viewerWin.body
+            .querySelectorAll<HTMLIFrameElement>('iframe')
+            .forEach((f) => {
+              f.src = 'about:blank';
+            });
           launchedViewers.delete(target!.id);
+          viewerWin.win.remove();
         },
       });
       viewerWin.win.classList.add('handout-viewer-win');
@@ -2749,7 +2918,12 @@ export function createHandoutsWindow(callbacks?: {
     entry.win.body
       .querySelectorAll<HTMLMediaElement>('video, audio')
       .forEach((m) => m.pause());
-    entry.win.setOpen(false);
+    entry.win.body
+      .querySelectorAll<HTMLIFrameElement>('iframe')
+      .forEach((f) => {
+        f.src = 'about:blank';
+      });
+    entry.win.setOpen(false, true);
     entry.win.win.remove();
     launchedViewers.delete(handoutId);
   }
@@ -2777,11 +2951,18 @@ export function createHandoutsWindow(callbacks?: {
     }
   }
 
+  function closeAllLaunchedHandouts(): void {
+    for (const hid of Array.from(launchedViewers.keys())) {
+      closeLaunchedHandout(hid);
+    }
+  }
+
   return {
     win,
     refresh,
     launchHandout,
     closeLaunchedHandout,
+    closeAllLaunchedHandouts,
     getHandoutById: (id: number) => items.find((i) => i.id === id),
     getAllItems: () => items,
   };

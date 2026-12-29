@@ -1,7 +1,17 @@
 import { api } from '../api';
-import type { CampaignSummary, User, UserRole } from '../types';
+import type {
+  CampaignSummary,
+  CharacterCategory,
+  Pf1eCharacter,
+  User,
+  UserRole,
+} from '../types';
 import { PAINT_PALETTE } from './paintWindow';
 import { applyThemeColor, getSavedThemeColor } from './theme';
+import {
+  closeAllCharacterWizards,
+  openCharacterWizard,
+} from './characterWizard';
 
 export interface LobbyViewController {
   show: (user: User) => Promise<void>;
@@ -12,7 +22,7 @@ function createDangerXButton(): HTMLButtonElement {
   const btn = document.createElement('button');
   btn.type = 'button';
   btn.className = 'btn-danger-x';
-  btn.textContent = 'X';
+  btn.textContent = '✕';
   return btn;
 }
 
@@ -145,10 +155,13 @@ export function createLobbyView(callbacks: {
   // 1. Merged Campaigns Accordion (default expanded)
   const campaignsAcc = createLobbyAccordion('Campaigns', true);
 
-  // 2. Admin Specific: User Management Accordion (default collapsed)
+  // 2. Character Vault Accordion (Lobby characters, multi-campaign link, Save As, Hero Lab Import)
+  const vaultAcc = createLobbyAccordion('Character Vault', true);
+
+  // 3. Admin Specific: User Management Accordion (default collapsed)
   const userMgmtAcc = createLobbyAccordion('User Management', false);
 
-  shell.append(topBar, campaignsAcc.card, userMgmtAcc.card);
+  shell.append(topBar, campaignsAcc.card, vaultAcc.card, userMgmtAcc.card);
   overlay.appendChild(shell);
   document.body.appendChild(overlay);
 
@@ -268,6 +281,7 @@ export function createLobbyView(callbacks: {
 
         const delBtn = createDangerXButton();
         delBtn.addEventListener('click', async () => {
+          if (!window.confirm(`Delete campaign "${c.name}" and all its scenes?`)) return;
           await api.deleteCampaign(c.id);
           await refreshLobby();
         });
@@ -487,6 +501,7 @@ export function createLobbyView(callbacks: {
         if (u.id !== currentUser?.id) {
           const delBtn = createDangerXButton();
           delBtn.addEventListener('click', async () => {
+            if (!window.confirm(`Delete user "${u.username}"?`)) return;
             await api.deleteAdminUser(u.id);
             await refreshLobby();
           });
@@ -532,11 +547,342 @@ export function createLobbyView(callbacks: {
     body.appendChild(userList);
   }
 
+  let vaultCategoryFilter: 'all' | CharacterCategory = 'all';
+
+  async function renderCharacterVault(
+    campaigns: CampaignSummary[]
+  ): Promise<void> {
+    const body = vaultAcc.body;
+    body.textContent = '';
+
+    const isGmOrAdmin =
+      Boolean(currentUser?.isAdmin) || currentUser?.role === 'gm';
+
+    // Hero Lab Import Row
+    const importRow = document.createElement('div');
+    importRow.className = 'panel-row';
+    importRow.style.flexWrap = 'wrap';
+    importRow.style.gap = '6px';
+
+    const hlInput = document.createElement('input');
+    hlInput.type = 'file';
+    hlInput.accept = '.por,.xml';
+    hlInput.multiple = true;
+    hlInput.style.display = 'none';
+
+    const importCatSel = document.createElement('select');
+    importCatSel.className = 'vtt-select';
+    importCatSel.style.width = '88px';
+    const catOpts: Array<[CharacterCategory, string]> = isGmOrAdmin
+      ? [
+          ['pc', 'As PC'],
+          ['npc', 'As NPC'],
+        ]
+      : [['pc', 'As PC']];
+    for (const [v, l] of catOpts) {
+      const o = document.createElement('option');
+      o.value = v;
+      o.textContent = l;
+      importCatSel.appendChild(o);
+    }
+
+    const importCampSel = document.createElement('select');
+    importCampSel.className = 'vtt-select';
+    importCampSel.style.width = '180px';
+    const lobbyOnlyOpt = document.createElement('option');
+    lobbyOnlyOpt.value = '';
+    lobbyOnlyOpt.textContent = 'Save to: Lobby Vault Only';
+    importCampSel.appendChild(lobbyOnlyOpt);
+    for (const c of campaigns) {
+      const o = document.createElement('option');
+      o.value = String(c.id);
+      o.textContent = `Lobby + ${c.name}`;
+      importCampSel.appendChild(o);
+    }
+
+    const createWizBtn = document.createElement('button');
+    createWizBtn.type = 'button';
+    createWizBtn.className = 'vtt-bar-btn active';
+    createWizBtn.textContent = '+ Create Character (Wizard)';
+    createWizBtn.addEventListener('click', () => {
+      openCharacterWizard({
+        mode: 'create',
+        campaigns,
+        defaultCampaignId: importCampSel.value ? Number(importCampSel.value) : null,
+        onSaved: () => {
+          void renderCharacterVault(campaigns);
+        },
+      });
+    });
+
+    const importBtn = document.createElement('button');
+    importBtn.type = 'button';
+    importBtn.className = 'vtt-bar-btn';
+    importBtn.textContent = 'Import Hero Lab (.por / .xml)';
+    importBtn.addEventListener('click', () => hlInput.click());
+
+    const importStatus = document.createElement('span');
+    importStatus.className = 'vtt-status-text';
+
+    hlInput.addEventListener('change', async () => {
+      const files = Array.from(hlInput.files ?? []);
+      hlInput.value = '';
+      if (files.length === 0) return;
+      importBtn.disabled = true;
+      importStatus.textContent = `Importing ${files.length} file(s)...`;
+      let totalImported = 0;
+      const errors: string[] = [];
+      const targetCat = importCatSel.value as CharacterCategory;
+      const targetCampId = importCampSel.value
+        ? Number(importCampSel.value)
+        : null;
+      for (const f of files) {
+        try {
+          const res = await api.importHeroLabFile(f, {
+            category: targetCat,
+            campaignId: targetCampId,
+            includeMinions: true,
+          });
+          totalImported += res.importedCount;
+        } catch (err) {
+          errors.push(
+            `${f.name}: ${err instanceof Error ? err.message : 'failed'}`
+          );
+        }
+      }
+      importBtn.disabled = false;
+      importStatus.textContent =
+        errors.length > 0
+          ? `Imported ${totalImported}; errors: ${errors.join('; ')}`
+          : `Imported ${totalImported} character(s) from Hero Lab.`;
+      await renderCharacterVault(campaigns);
+    });
+
+    importRow.append(
+      hlInput,
+      createWizBtn,
+      importBtn,
+      importCatSel,
+      importCampSel,
+      importStatus
+    );
+    body.appendChild(importRow);
+
+    // Filter Row
+    const filterRow = document.createElement('div');
+    filterRow.className = 'panel-row';
+    filterRow.style.gap = '6px';
+    for (const [key, label] of [
+      ['all', 'All'],
+      ['pc', 'PCs'],
+      ['npc', 'NPCs'],
+    ] as const) {
+      const fb = document.createElement('button');
+      fb.type = 'button';
+      fb.className = 'mini-btn';
+      if (vaultCategoryFilter === key) fb.classList.add('active');
+      fb.textContent = label;
+      fb.addEventListener('click', () => {
+        vaultCategoryFilter = key;
+        void renderCharacterVault(campaigns);
+      });
+      filterRow.appendChild(fb);
+    }
+    body.appendChild(filterRow);
+
+    const listEl = document.createElement('div');
+    listEl.className = 'vtt-list';
+
+    try {
+      const { characters } = await api.listCharacters('vault');
+      const filtered: Pf1eCharacter[] =
+        vaultCategoryFilter === 'all'
+          ? characters
+          : characters.filter((c) => c.category === vaultCategoryFilter);
+
+      if (filtered.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'vtt-status-text';
+        empty.textContent = 'No characters in vault yet. Import a Hero Lab .por/.xml file above.';
+        listEl.appendChild(empty);
+      } else {
+        for (const ch of filtered) {
+          const card = document.createElement('div');
+          card.className = 'lobby-subcard';
+
+          const topRow = document.createElement('div');
+          topRow.className = 'panel-row';
+          topRow.style.justifyContent = 'space-between';
+          topRow.style.flexWrap = 'wrap';
+
+          const left = document.createElement('div');
+          left.className = 'panel-row';
+          left.style.gap = '8px';
+
+          if (ch.avatarUrl) {
+            const img = document.createElement('img');
+            img.src = ch.avatarUrl;
+            img.alt = ch.name;
+            img.style.width = '28px';
+            img.style.height = '28px';
+            img.style.borderRadius = '50%';
+            img.style.objectFit = 'cover';
+            img.style.border = '1px solid var(--border-gold)';
+            left.appendChild(img);
+          }
+
+          const titleWrap = document.createElement('div');
+          const lvl = (ch.classes ?? []).reduce((s, cl) => s + (cl.level || 0), 0);
+          const classStr =
+            (ch.classes ?? []).map((cl) => `${cl.name} ${cl.level}`).join(' / ') ||
+            (ch.cr ? `CR ${ch.cr}` : `Lvl ${lvl}`);
+          const nameEl = document.createElement('strong');
+          nameEl.style.color = 'var(--text-main)';
+          nameEl.textContent = ch.name;
+          const metaEl = document.createElement('span');
+          metaEl.style.marginLeft = '8px';
+          metaEl.style.color = 'var(--text-muted)';
+          metaEl.textContent = `${ch.race || ''} ${classStr}`.trim();
+          titleWrap.append(nameEl, metaEl);
+
+          const catBadge = document.createElement('span');
+          catBadge.className = 'vtt-badge';
+          catBadge.textContent = ch.category.toUpperCase();
+
+          left.append(titleWrap, catBadge);
+
+          const actions = document.createElement('div');
+          actions.className = 'panel-row';
+          actions.style.gap = '6px';
+
+          if (campaigns.length > 0) {
+            const cSel = document.createElement('select');
+            cSel.className = 'vtt-select';
+            cSel.style.width = '150px';
+            for (const c of campaigns) {
+              const o = document.createElement('option');
+              o.value = String(c.id);
+              o.textContent = c.name;
+              cSel.appendChild(o);
+            }
+            const rSel = document.createElement('select');
+            rSel.className = 'vtt-select';
+            rSel.style.width = '76px';
+            for (const [v, l] of catOpts) {
+              const o = document.createElement('option');
+              o.value = v;
+              o.textContent = l.replace('As ', '');
+              rSel.appendChild(o);
+            }
+            rSel.value = isGmOrAdmin ? ch.category : 'pc';
+
+            const linkBtn = document.createElement('button');
+            linkBtn.type = 'button';
+            linkBtn.className = 'mini-btn';
+            linkBtn.textContent = 'Link';
+            linkBtn.title = 'Link to campaign (edits sync back to Lobby Vault)';
+            linkBtn.addEventListener('click', async () => {
+              const cid = Number(cSel.value);
+              if (!cid) return;
+              await api.linkCharacterToCampaign(
+                ch.id,
+                cid,
+                rSel.value as CharacterCategory
+              );
+              await renderCharacterVault(campaigns);
+            });
+            actions.append(cSel, rSel, linkBtn);
+          }
+
+          const editWizBtn = document.createElement('button');
+          editWizBtn.type = 'button';
+          editWizBtn.className = 'mini-btn';
+          editWizBtn.textContent = 'Edit';
+          editWizBtn.title = 'Open Character Editor Wizard';
+          editWizBtn.addEventListener('click', () => {
+            openCharacterWizard({
+              mode: 'edit',
+              initialChar: ch,
+              campaigns,
+              onSaved: () => {
+                void renderCharacterVault(campaigns);
+              },
+            });
+          });
+          actions.appendChild(editWizBtn);
+
+          const saveAsBtn = document.createElement('button');
+          saveAsBtn.type = 'button';
+          saveAsBtn.className = 'mini-btn';
+          saveAsBtn.textContent = 'Save As';
+          saveAsBtn.title = 'Clone into an independent copy';
+          saveAsBtn.addEventListener('click', async () => {
+            const nextName = window.prompt(
+              'Save independent copy as:',
+              `${ch.name} (Copy)`
+            );
+            if (!nextName || !nextName.trim()) return;
+            await api.cloneCharacter(ch.id, {
+              name: nextName.trim(),
+              category: ch.category,
+              campaignId: null,
+            });
+            await renderCharacterVault(campaigns);
+          });
+          actions.appendChild(saveAsBtn);
+
+          if (isGmOrAdmin || ch.ownerId === currentUser?.id) {
+            const delBtn = createDangerXButton();
+            delBtn.title = 'Delete from Vault and all campaigns';
+            delBtn.addEventListener('click', async () => {
+              if (!window.confirm(`Delete "${ch.name}" from the Vault?`)) return;
+              await api.deleteCharacter(ch.id);
+              await renderCharacterVault(campaigns);
+            });
+            actions.appendChild(delBtn);
+          }
+
+          topRow.append(left, actions);
+          card.appendChild(topRow);
+
+          const linked = ch.campaigns ?? [];
+          if (linked.length > 0) {
+            const chips = document.createElement('div');
+            chips.className = 'lobby-member-chips';
+            for (const lc of linked) {
+              const chip = document.createElement('div');
+              chip.className = 'lobby-member-chip';
+              const txt = document.createElement('span');
+              txt.textContent = `${lc.campaignName} (${lc.category.toUpperCase()})`;
+              chip.appendChild(txt);
+              const unBtn = createDangerXButton();
+              unBtn.title = 'Unlink from this campaign (keeps in Lobby Vault)';
+              unBtn.addEventListener('click', async () => {
+                await api.unlinkCharacterFromCampaign(ch.id, lc.campaignId);
+                await renderCharacterVault(campaigns);
+              });
+              chip.appendChild(unBtn);
+              chips.appendChild(chip);
+            }
+            card.appendChild(chips);
+          }
+
+          listEl.appendChild(card);
+        }
+      }
+    } catch {
+      listEl.textContent = 'Could not load Character Vault.';
+    }
+
+    body.appendChild(listEl);
+  }
+
   async function refreshLobby(): Promise<void> {
     if (!currentUser) return;
     userTitle.textContent = `${currentUser.displayName} (${currentUser.username})`;
     const { campaigns, canCreateCampaign } = await api.listCampaigns();
     await renderCampaigns(campaigns, canCreateCampaign);
+    await renderCharacterVault(campaigns);
     await renderUserManagement();
   }
 
@@ -553,6 +899,7 @@ export function createLobbyView(callbacks: {
       await refreshLobby();
     },
     hide: () => {
+      closeAllCharacterWizards();
       overlay.style.display = 'none';
     },
   };

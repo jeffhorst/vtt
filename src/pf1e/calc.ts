@@ -176,7 +176,8 @@ export function syncClassSkills(char: Pf1eCharacter): boolean {
   for (const cls of char.classes) {
     const rawName = cls.name.toLowerCase();
     for (const [key, list] of Object.entries(PF1E_CLASS_SKILLS)) {
-      if (rawName.includes(key)) {
+      const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      if (new RegExp(`\\b${escaped}\\b`, 'i').test(rawName)) {
         for (const sk of list) {
           if (sk === 'Knowledge (all)') allKnowledge = true;
           else matched.add(sk.toLowerCase());
@@ -260,6 +261,11 @@ export function calculateCharacterStats(
       : Math.floor(lvl / 3);
   }
 
+  const ov = char.gmOverrides;
+  if (typeof ov?.bab === 'number' && Number.isFinite(ov.bab)) {
+    bab = ov.bab;
+  }
+
   const iterativeBab: number[] = [bab];
   if (toggles.iterativeAttacks) {
     for (let b = bab - 5; b >= 1; b -= 5) {
@@ -301,10 +307,11 @@ export function calculateCharacterStats(
 
   for (const item of char.acItems) {
     if (!item.equipped) continue;
-    if (item.kind === 'armor') armor += item.acBonus;
-    else if (item.kind === 'shield') shield += item.acBonus;
-    else if (item.kind === 'natural') natural += item.acBonus;
-    else if (item.kind === 'deflection') deflection += item.acBonus;
+    // PF1e: armor, shield, natural, and deflection bonuses do not stack (highest applies); dodge & untyped stack
+    if (item.kind === 'armor') armor = Math.max(armor, item.acBonus);
+    else if (item.kind === 'shield') shield = Math.max(shield, item.acBonus);
+    else if (item.kind === 'natural') natural = Math.max(natural, item.acBonus);
+    else if (item.kind === 'deflection') deflection = Math.max(deflection, item.acBonus);
     else if (item.kind === 'dodge') dodge += item.acBonus;
     else acMisc += item.acBonus;
 
@@ -358,6 +365,7 @@ export function calculateCharacterStats(
     specialSizeMod +
     deflection +
     dodge +
+    acMisc +
     sumTypedMods(tMods, 'cmd');
   const initiative =
     abilities.dex.mod + (char.initMisc ?? 0) + sumTypedMods(tMods, 'init');
@@ -437,9 +445,10 @@ export function calculateCharacterStats(
     const rawDmgAbilMod = atk.damageAbility
       ? abilities[atk.damageAbility]?.mod ?? 0
       : 0;
-    const dmgAbilMod = atk.twoHanded
-      ? Math.floor(rawDmgAbilMod * 1.5)
-      : rawDmgAbilMod;
+    const dmgAbilMod =
+      atk.twoHanded && rawDmgAbilMod > 0
+        ? Math.floor(rawDmgAbilMod * 1.5)
+        : rawDmgAbilMod;
     const damageBonus =
       dmgAbilMod + (atk.enhancement ?? 0) + modDmgFlat + globalDmgMod;
 
@@ -458,24 +467,51 @@ export function calculateCharacterStats(
     };
   });
 
+  const finalBab = bab;
+  const finalIterativeBab = iterativeBab;
+  const finalFort =
+    typeof ov?.fort === 'number' && Number.isFinite(ov.fort) ? ov.fort : fort;
+  const finalRef =
+    typeof ov?.ref === 'number' && Number.isFinite(ov.ref) ? ov.ref : ref;
+  const finalWill =
+    typeof ov?.will === 'number' && Number.isFinite(ov.will) ? ov.will : will;
+  const finalAcTotal =
+    typeof ov?.ac === 'number' && Number.isFinite(ov.ac) ? ov.ac : acTotal;
+  const finalAcTouch =
+    typeof ov?.touchAc === 'number' && Number.isFinite(ov.touchAc)
+      ? ov.touchAc
+      : acTouch;
+  const finalAcFlat =
+    typeof ov?.flatFootedAc === 'number' && Number.isFinite(ov.flatFootedAc)
+      ? ov.flatFootedAc
+      : acFlatFooted;
+  const finalCmb =
+    typeof ov?.cmb === 'number' && Number.isFinite(ov.cmb) ? ov.cmb : cmb;
+  const finalCmd =
+    typeof ov?.cmd === 'number' && Number.isFinite(ov.cmd) ? ov.cmd : cmd;
+  const finalInit =
+    typeof ov?.initiative === 'number' && Number.isFinite(ov.initiative)
+      ? ov.initiative
+      : initiative;
+
   return {
     toggles,
     totalLevel,
     abilities,
-    bab,
-    iterativeBab,
+    bab: finalBab,
+    iterativeBab: finalIterativeBab,
     saves: {
-      fort,
-      ref,
-      will,
+      fort: finalFort,
+      ref: finalRef,
+      will: finalWill,
       baseFort,
       baseRef,
       baseWill,
     },
     ac: {
-      total: acTotal,
-      touch: acTouch,
-      flatFooted: acFlatFooted,
+      total: finalAcTotal,
+      touch: finalAcTouch,
+      flatFooted: finalAcFlat,
       armor,
       shield,
       dex: effectiveDexToAc,
@@ -487,12 +523,102 @@ export function calculateCharacterStats(
       maxDex,
       armorCheckPenalty,
     },
-    cmb,
-    cmd,
-    initiative,
+    cmb: finalCmb,
+    cmd: finalCmd,
+    initiative: finalInit,
     concentration,
     spellDcByLevel,
     skills,
     attacks,
   };
+}
+
+/** Sort PF1e spells by level (0 through 9), then alphabetically A–Z within each level. */
+export function sortSpells<T extends { level: number; name: string }>(
+  spells: readonly T[]
+): T[] {
+  return [...spells].sort((a, b) => {
+    const la = Number.isFinite(a.level) ? Math.max(0, Math.min(9, Math.floor(a.level))) : 99;
+    const lb = Number.isFinite(b.level) ? Math.max(0, Math.min(9, Math.floor(b.level))) : 99;
+    if (la !== lb) return la - lb;
+    return (a.name || '').localeCompare(b.name || '', undefined, {
+      sensitivity: 'base',
+    });
+  });
+}
+
+/** Generate ranked Codex lookup queries from a character sheet entry label. */
+export function buildCodexSearchQueries(
+  rawName: string,
+  fallbackExtra?: string
+): string[] {
+  const queries: string[] = [];
+  const push = (q: string) => {
+    const clean = q.replace(/\s+/g, ' ').trim();
+    if (clean.length >= 2 && !queries.some((x) => x.toLowerCase() === clean.toLowerCase())) {
+      queries.push(clean);
+    }
+  };
+
+  const base = (rawName || '').trim();
+  if (!base) {
+    if (fallbackExtra) push(fallbackExtra);
+    return queries;
+  }
+
+  const strippedTags = base
+    .replace(
+      /\s*\([^)]*(?:\/day|\/week|\/round|\bEx\b|\bSp\b|\bSu\b|@\s*[\d.]+\s*lbs?|CL\s*\d+|\d+\/\d+)[^)]*\)/gi,
+      ''
+    )
+    .replace(/\s*[-+]\d+\/\+\d+$/g, '')
+    .trim();
+  push(strippedTags);
+
+  const domainMatch = base.match(/Cleric\s+Domain\s*\(([^)]+)\)/i);
+  if (domainMatch?.[1]) {
+    push(`${domainMatch[1].trim()} Domain`);
+    push(domainMatch[1].trim());
+  }
+  const bloodlineMatch = base.match(/Bloodline(?:\s+Arcana)?:\s*([^(\n]+)/i);
+  if (bloodlineMatch?.[1]) {
+    push(`${bloodlineMatch[1].trim()} Bloodline`);
+    push(bloodlineMatch[1].trim());
+  }
+
+  const noParens = strippedTags.replace(/\s*\([^)]*\)/g, '').trim();
+  push(noParens);
+
+  const noEnh = noParens
+    .replace(
+      /^(?:masterwork|mwk|cold iron|alchemical silver|mithral|adamantine|darkwood)\s+/i,
+      ''
+    )
+    .replace(/^\+\d+\s+/, '')
+    .replace(/\s*\+\d+$/, '')
+    .replace(/,\s*(?:masterwork|mwk|silver|platinum|cold iron|darkwood).*$/i, '')
+    .trim();
+  push(noEnh);
+
+  const magicConsumable = noEnh.match(/^(?:potion|wand|scroll|oil)\s+of\s+(.+)$/i);
+  if (magicConsumable?.[1]) {
+    const inner = magicConsumable[1].trim();
+    const inv = inner.match(/^([^,]+),\s*(lesser|greater|mass|communal|improved)$/i);
+    if (inv) {
+      push(`${inv[2]} ${inv[1]}`);
+    }
+    push(inner);
+  }
+
+  if (noParens.includes(',')) {
+    const [head, tail] = noParens.split(',', 2).map((s) => s.trim());
+    if (/^(lesser|greater|mass|improved|composite)$/i.test(tail)) {
+      push(`${tail} ${head}`);
+    }
+    push(head);
+  }
+
+  push(base);
+  if (fallbackExtra) push(fallbackExtra);
+  return queries;
 }

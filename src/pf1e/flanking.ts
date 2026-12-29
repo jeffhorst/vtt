@@ -139,12 +139,40 @@ function segmentsIntersect(
   dx: number,
   dy: number
 ): boolean {
-  const ccw = (p1x: number, p1y: number, p2x: number, p2y: number, p3x: number, p3y: number) =>
-    (p3y - p1y) * (p2x - p1x) > (p2y - p1y) * (p3x - p1x);
-  return (
-    ccw(ax, ay, cx, cy, dx, dy) !== ccw(bx, by, cx, cy, dx, dy) &&
-    ccw(ax, ay, bx, by, cx, cy) !== ccw(ax, ay, bx, by, dx, dy)
-  );
+  const orient = (
+    p1x: number,
+    p1y: number,
+    p2x: number,
+    p2y: number,
+    p3x: number,
+    p3y: number
+  ) => (p2x - p1x) * (p3y - p1y) - (p2y - p1y) * (p3x - p1x);
+  const onSeg = (
+    p1x: number,
+    p1y: number,
+    p2x: number,
+    p2y: number,
+    qx: number,
+    qy: number
+  ) =>
+    qx >= Math.min(p1x, p2x) - 1e-6 &&
+    qx <= Math.max(p1x, p2x) + 1e-6 &&
+    qy >= Math.min(p1y, p2y) - 1e-6 &&
+    qy <= Math.max(p1y, p2y) + 1e-6;
+
+  const o1 = orient(ax, ay, bx, by, cx, cy);
+  const o2 = orient(ax, ay, bx, by, dx, dy);
+  const o3 = orient(cx, cy, dx, dy, ax, ay);
+  const o4 = orient(cx, cy, dx, dy, bx, by);
+
+  if (((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) && ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0))) {
+    return true;
+  }
+  if (Math.abs(o1) < 1e-6 && onSeg(ax, ay, bx, by, cx, cy)) return true;
+  if (Math.abs(o2) < 1e-6 && onSeg(ax, ay, bx, by, dx, dy)) return true;
+  if (Math.abs(o3) < 1e-6 && onSeg(cx, cy, dx, dy, ax, ay)) return true;
+  if (Math.abs(o4) < 1e-6 && onSeg(cx, cy, dx, dy, bx, by)) return true;
+  return false;
 }
 
 function hasBlockingWall(
@@ -519,6 +547,18 @@ export function evaluateFlankingForAttack(
         continue;
       }
       threateningAllies.push({ tok: allyTok, char: allyChar });
+      const attackerBox = getTokenBox(attackerTok, attackerChar, gridSize);
+      const allyBox = getTokenBox(allyTok, allyChar, gridSize);
+      const allyAdjacent =
+        Math.max(
+          0,
+          attackerBox.minX - allyBox.maxX,
+          allyBox.minX - attackerBox.maxX,
+          attackerBox.minY - allyBox.maxY,
+          allyBox.minY - attackerBox.maxY
+        ) <=
+        0.2 * gridSize;
+
       if (
         segmentCrossesOppositeBorders(
           attackerTok.x,
@@ -528,7 +568,7 @@ export function evaluateFlankingForAttack(
           targetBox,
           gridSize
         ) ||
-        attackerPackFlanking
+        (attackerPackFlanking && allyAdjacent)
       ) {
         oppositeAllies.push({ tok: allyTok, char: allyChar });
       }
@@ -552,7 +592,15 @@ export function evaluateFlankingForAttack(
     const bothOutflank =
       attackerOutflank &&
       flankers.some((a) => hasTextRule(a.char, /\boutflank\b/i));
-    const attackBonus = (bothOutflank ? 4 : 2) + (hasMenacing ? 2 : 0);
+    const allyMenacing = flankers.some((a) =>
+      Boolean(
+        a.char?.attacks?.some((w) =>
+          /\bmenacing\b/i.test(`${w.name} ${w.notes ?? ''}`)
+        )
+      )
+    );
+    const attackBonus =
+      (bothOutflank ? 4 : 2) + (hasMenacing || allyMenacing ? 2 : 0);
 
     const extraDamageDice: string[] = [];
     const extraDamageTypes: string[] = [];

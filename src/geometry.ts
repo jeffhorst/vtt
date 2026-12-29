@@ -1,17 +1,20 @@
 import {
   camera,
   getTokenRadius,
+  grid,
   lights,
   rulesConfig,
+  spellTemplates,
   tokens,
   walls,
 } from './state';
-import { distToWall } from './wallTools';
+import { distToWall, getWallSegments } from './wallTools';
 import type {
   Bounds,
   LightSource,
   Point,
   Segment,
+  SpellTemplate,
   Token,
   VisibilityHit,
   WallSegment,
@@ -119,6 +122,48 @@ export function raySegmentIntersect(
   return Infinity;
 }
 
+function segmentIntersectionPoint(a: Segment, b: Segment): Point | null {
+  // Fast AABB reject
+  if (
+    Math.max(a.x1, a.x2) < Math.min(b.x1, b.x2) - 1e-6 ||
+    Math.max(b.x1, b.x2) < Math.min(a.x1, a.x2) - 1e-6 ||
+    Math.max(a.y1, a.y2) < Math.min(b.y1, b.y2) - 1e-6 ||
+    Math.max(b.y1, b.y2) < Math.min(a.y1, a.y2) - 1e-6
+  ) {
+    return null;
+  }
+  const rdx = a.x2 - a.x1;
+  const rdy = a.y2 - a.y1;
+  const sdx = b.x2 - b.x1;
+  const sdy = b.y2 - b.y1;
+  const denom = rdx * sdy - rdy * sdx;
+  if (Math.abs(denom) < 1e-9) return null;
+  const qpx = b.x1 - a.x1;
+  const qpy = b.y1 - a.y1;
+  const t = (qpx * sdy - qpy * sdx) / denom;
+  const u = (qpx * rdy - qpy * rdx) / denom;
+  if (t > 1e-6 && t < 1 - 1e-6 && u > 1e-6 && u < 1 - 1e-6) {
+    return { x: a.x1 + t * rdx, y: a.y1 + t * rdy };
+  }
+  return null;
+}
+
+const staticWallIntersectionsCache = new WeakMap<Segment[], Point[]>();
+
+function getStaticWallIntersections(blockingSegs: Segment[]): Point[] {
+  const cached = staticWallIntersectionsCache.get(blockingSegs);
+  if (cached) return cached;
+  const pts: Point[] = [];
+  for (let i = 0; i < blockingSegs.length; i++) {
+    for (let j = i + 1; j < blockingSegs.length; j++) {
+      const ix = segmentIntersectionPoint(blockingSegs[i], blockingSegs[j]);
+      if (ix) pts.push(ix);
+    }
+  }
+  staticWallIntersectionsCache.set(blockingSegs, pts);
+  return pts;
+}
+
 export function computeVisibilityPolygon(
   ox: number,
   oy: number,
@@ -126,27 +171,35 @@ export function computeVisibilityPolygon(
   bounds: Bounds
 ): VisibilityHit[] {
   const { left, top, right, bottom } = bounds;
-  const allSegs: Segment[] = [
-    ...blockingSegs,
+  const boundSegs: Segment[] = [
     { x1: left, y1: top, x2: right, y2: top },
     { x1: right, y1: top, x2: right, y2: bottom },
     { x1: right, y1: bottom, x2: left, y2: bottom },
     { x1: left, y1: bottom, x2: left, y2: top },
   ];
+  const allSegs: Segment[] = [...blockingSegs, ...boundSegs];
 
   const points: Point[] = [];
   const seen = new Set<string>();
+  const addPoint = (px: number, py: number) => {
+    const key = `${Math.round(px * 100)},${Math.round(py * 100)}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      points.push({ x: px, y: py });
+    }
+  };
   for (const s of allSegs) {
-    const endpoints: [number, number][] = [
-      [s.x1, s.y1],
-      [s.x2, s.y2],
-    ];
-    for (const [px, py] of endpoints) {
-      const key = `${Math.round(px * 100)},${Math.round(py * 100)}`;
-      if (!seen.has(key)) {
-        seen.add(key);
-        points.push({ x: px, y: py });
-      }
+    addPoint(s.x1, s.y1);
+    addPoint(s.x2, s.y2);
+  }
+  // Reuse cached static wall-wall intersections; only intersect walls with the 4 bounds edges per call
+  for (const pt of getStaticWallIntersections(blockingSegs)) {
+    addPoint(pt.x, pt.y);
+  }
+  for (const w of blockingSegs) {
+    for (const b of boundSegs) {
+      const ix = segmentIntersectionPoint(w, b);
+      if (ix) addPoint(ix.x, ix.y);
     }
   }
 
@@ -265,4 +318,258 @@ export function findLightAt(
 
 function gridSizeFallback(): number {
   return Math.max(16, getTokenRadius() / 0.4);
+}
+
+export function snapToGridIntersection(wx: number, wy: number): Point {
+  const gs = Math.max(1, grid.size);
+  return {
+    x: Math.round((wx - grid.offsetX) / gs) * gs + grid.offsetX,
+    y: Math.round((wy - grid.offsetY) / gs) * gs + grid.offsetY,
+  };
+}
+
+export function snapToGridCenter(wx: number, wy: number): Point {
+  const gs = Math.max(1, grid.size);
+  const col = Math.floor((wx - grid.offsetX) / gs);
+  const row = Math.floor((wy - grid.offsetY) / gs);
+  return {
+    x: col * gs + grid.offsetX + gs / 2,
+    y: row * gs + grid.offsetY + gs / 2,
+  };
+}
+
+function normalizeAngleDelta(a: number, b: number): number {
+  let d = a - b;
+  while (d > Math.PI) d -= Math.PI * 2;
+  while (d < -Math.PI) d += Math.PI * 2;
+  return Math.abs(d);
+}
+
+export function resolveTemplateOrigin(
+  tpl: Pick<SpellTemplate, 'x' | 'y' | 'attachedTokenId'>
+): Point {
+  if (tpl.attachedTokenId != null) {
+    const tok = tokens.find((t) => t.id === tpl.attachedTokenId);
+    if (tok) return { x: tok.x, y: tok.y };
+  }
+  return { x: tpl.x, y: tpl.y };
+}
+
+export function getTemplateVisibilityPolygon(
+  tpl: Pick<SpellTemplate, 'x' | 'y' | 'sizeFt' | 'clipWalls' | 'attachedTokenId'>
+): VisibilityHit[] | null {
+  if (tpl.clipWalls === false) return null;
+  const blockingWalls = walls.filter((w) => w.type === 'wall' || !w.open);
+  if (blockingWalls.length === 0) return null;
+  const origin = resolveTemplateOrigin(tpl);
+  const gs = Math.max(1, grid.size);
+  const scale = rulesConfig.feetPerSquare || 5;
+  const extent = Math.max(gs * 2, (tpl.sizeFt / scale) * gs + gs * 2);
+  const bounds: Bounds = {
+    left: origin.x - extent,
+    top: origin.y - extent,
+    right: origin.x + extent,
+    bottom: origin.y + extent,
+  };
+  const blockingSegs = blockingWalls
+    .flatMap((w) => getWallSegments(w))
+    .filter(
+      (s) =>
+        Math.max(s.x1, s.x2) >= bounds.left &&
+        Math.min(s.x1, s.x2) <= bounds.right &&
+        Math.max(s.y1, s.y2) >= bounds.top &&
+        Math.min(s.y1, s.y2) <= bounds.bottom
+    );
+  if (blockingSegs.length === 0) return null;
+  return computeVisibilityPolygon(origin.x, origin.y, blockingSegs, bounds);
+}
+
+export function getSpellTemplateCells(
+  tpl: Pick<
+    SpellTemplate,
+    'kind' | 'x' | 'y' | 'sizeFt' | 'angleRad' | 'clipWalls' | 'attachedTokenId'
+  >,
+  visPolyOverride?: VisibilityHit[] | null
+): Array<{ col: number; row: number }> {
+  const gs = Math.max(1, grid.size);
+  const scale = rulesConfig.feetPerSquare || 5;
+  const squares = Math.max(1, tpl.sizeFt / scale);
+  const radiusPx = squares * gs;
+  const origin = resolveTemplateOrigin(tpl);
+  const visPoly =
+    visPolyOverride !== undefined
+      ? visPolyOverride
+      : getTemplateVisibilityPolygon(tpl);
+  const cells: Array<{ col: number; row: number }> = [];
+
+  const inLoE = (cx: number, cy: number): boolean => {
+    if (!visPoly || visPoly.length < 3) return true;
+    return pointInPolygon(cx, cy, visPoly);
+  };
+
+  if (tpl.kind === 'radius') {
+    const minCol = Math.floor((origin.x - radiusPx - grid.offsetX) / gs) - 1;
+    const maxCol = Math.ceil((origin.x + radiusPx - grid.offsetX) / gs) + 1;
+    const minRow = Math.floor((origin.y - radiusPx - grid.offsetY) / gs) - 1;
+    const maxRow = Math.ceil((origin.y + radiusPx - grid.offsetY) / gs) + 1;
+    const maxDist = radiusPx + 1e-3;
+    for (let c = minCol; c <= maxCol; c++) {
+      const cx = c * gs + grid.offsetX + gs / 2;
+      for (let r = minRow; r <= maxRow; r++) {
+        const cy = r * gs + grid.offsetY + gs / 2;
+        if (Math.hypot(cx - origin.x, cy - origin.y) <= maxDist && inLoE(cx, cy)) {
+          cells.push({ col: c, row: r });
+        }
+      }
+    }
+    return cells;
+  }
+
+  if (tpl.kind === 'cube') {
+    const halfPx = radiusPx / 2;
+    const minX = origin.x - halfPx;
+    const maxX = origin.x + halfPx;
+    const minY = origin.y - halfPx;
+    const maxY = origin.y + halfPx;
+    const minCol = Math.floor((minX - grid.offsetX) / gs) - 1;
+    const maxCol = Math.ceil((maxX - grid.offsetX) / gs) + 1;
+    const minRow = Math.floor((minY - grid.offsetY) / gs) - 1;
+    const maxRow = Math.ceil((maxY - grid.offsetY) / gs) + 1;
+    for (let c = minCol; c <= maxCol; c++) {
+      const cx = c * gs + grid.offsetX + gs / 2;
+      if (cx < minX - 1e-3 || cx > maxX + 1e-3) continue;
+      for (let r = minRow; r <= maxRow; r++) {
+        const cy = r * gs + grid.offsetY + gs / 2;
+        if (cy >= minY - 1e-3 && cy <= maxY + 1e-3 && inLoE(cx, cy)) {
+          cells.push({ col: c, row: r });
+        }
+      }
+    }
+    return cells;
+  }
+
+  if (tpl.kind === 'cone') {
+    const minCol = Math.floor((origin.x - radiusPx - grid.offsetX) / gs) - 1;
+    const maxCol = Math.ceil((origin.x + radiusPx - grid.offsetX) / gs) + 1;
+    const minRow = Math.floor((origin.y - radiusPx - grid.offsetY) / gs) - 1;
+    const maxRow = Math.ceil((origin.y + radiusPx - grid.offsetY) / gs) + 1;
+    const maxDist = radiusPx + 1e-3;
+    const halfArc = Math.PI / 4 + 1e-3;
+    for (let c = minCol; c <= maxCol; c++) {
+      const cx = c * gs + grid.offsetX + gs / 2;
+      for (let r = minRow; r <= maxRow; r++) {
+        const cy = r * gs + grid.offsetY + gs / 2;
+        const dx = cx - origin.x;
+        const dy = cy - origin.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist <= 1e-3 || dist > maxDist) continue;
+        const ang = Math.atan2(dy, dx);
+        if (normalizeAngleDelta(ang, tpl.angleRad) <= halfArc && inLoE(cx, cy)) {
+          cells.push({ col: c, row: r });
+        }
+      }
+    }
+    return cells;
+  }
+
+  // Line: 5 ft wide beam extending sizeFt from origin along angleRad
+  const x2 = origin.x + Math.cos(tpl.angleRad) * radiusPx;
+  const y2 = origin.y + Math.sin(tpl.angleRad) * radiusPx;
+  const pad = gs;
+  const minCol = Math.floor((Math.min(origin.x, x2) - pad - grid.offsetX) / gs);
+  const maxCol = Math.ceil((Math.max(origin.x, x2) + pad - grid.offsetX) / gs);
+  const minRow = Math.floor((Math.min(origin.y, y2) - pad - grid.offsetY) / gs);
+  const maxRow = Math.ceil((Math.max(origin.y, y2) + pad - grid.offsetY) / gs);
+  const halfWidth = gs * 0.5 - 0.5;
+  for (let c = minCol; c <= maxCol; c++) {
+    const cx = c * gs + grid.offsetX + gs / 2;
+    for (let r = minRow; r <= maxRow; r++) {
+      const cy = r * gs + grid.offsetY + gs / 2;
+      if (
+        distToSegment(cx, cy, origin.x, origin.y, x2, y2) <= halfWidth &&
+        inLoE(cx, cy)
+      ) {
+        cells.push({ col: c, row: r });
+      }
+    }
+  }
+  return cells;
+}
+
+export function getTokensInSpellTemplate(
+  tpl: Pick<
+    SpellTemplate,
+    'kind' | 'x' | 'y' | 'sizeFt' | 'angleRad' | 'clipWalls' | 'attachedTokenId'
+  >,
+  isVisibleFilter?: (t: Token) => boolean,
+  cellsOverride?: Array<{ col: number; row: number }>
+): Token[] {
+  const gs = Math.max(1, grid.size);
+  const cells = cellsOverride ?? getSpellTemplateCells(tpl);
+  if (cells.length === 0) return [];
+  const cellSet = new Set(cells.map((c) => `${c.col},${c.row}`));
+  const hit: Token[] = [];
+  for (const tok of tokens) {
+    if (isVisibleFilter && !isVisibleFilter(tok)) continue;
+    const col = Math.floor((tok.x - grid.offsetX) / gs);
+    const row = Math.floor((tok.y - grid.offsetY) / gs);
+    if (cellSet.has(`${col},${row}`)) {
+      hit.push(tok);
+      continue;
+    }
+    // Also check multi-square Large+ token footprint corners
+    const r = tok.size ?? getTokenRadius();
+    if (r > gs * 0.55) {
+      const minC = Math.floor((tok.x - r * 0.75 - grid.offsetX) / gs);
+      const maxC = Math.floor((tok.x + r * 0.75 - grid.offsetX) / gs);
+      const minR = Math.floor((tok.y - r * 0.75 - grid.offsetY) / gs);
+      const maxR = Math.floor((tok.y + r * 0.75 - grid.offsetY) / gs);
+      let found = false;
+      for (let c = minC; c <= maxC && !found; c++) {
+        for (let rr = minR; rr <= maxR; rr++) {
+          if (cellSet.has(`${c},${rr}`)) {
+            found = true;
+            break;
+          }
+        }
+      }
+      if (found) hit.push(tok);
+    }
+  }
+  return hit;
+}
+
+export function findSpellTemplateAt(x: number, y: number): SpellTemplate | null {
+  const gs = Math.max(1, grid.size);
+  const scale = rulesConfig.feetPerSquare || 5;
+  for (let i = spellTemplates.length - 1; i >= 0; i--) {
+    const t = spellTemplates[i];
+    const origin = resolveTemplateOrigin(t);
+    const lenPx = Math.max(gs * 0.5, (t.sizeFt / scale) * gs);
+    if (t.kind === 'radius') {
+      if (Math.hypot(x - origin.x, y - origin.y) <= lenPx) return t;
+    } else if (t.kind === 'cube') {
+      const half = lenPx / 2;
+      if (
+        Math.abs(x - origin.x) <= half &&
+        Math.abs(y - origin.y) <= half
+      ) {
+        return t;
+      }
+    } else if (t.kind === 'cone') {
+      const dx = x - origin.x;
+      const dy = y - origin.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist <= lenPx && (dist < gs * 0.35 || normalizeAngleDelta(Math.atan2(dy, dx), t.angleRad) <= Math.PI / 4 + 0.02)) {
+        return t;
+      }
+    } else if (t.kind === 'line') {
+      const x2 = origin.x + Math.cos(t.angleRad) * lenPx;
+      const y2 = origin.y + Math.sin(t.angleRad) * lenPx;
+      if (distToSegment(x, y, origin.x, origin.y, x2, y2) <= gs * 0.55) {
+        return t;
+      }
+    }
+  }
+  return null;
 }

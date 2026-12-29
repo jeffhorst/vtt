@@ -6,6 +6,7 @@ import type {
   AutomationShapeKind,
   CameraState,
   CellCoord,
+  DraftAmbientZone,
   DraftWall,
   FogState,
   GridState,
@@ -13,13 +14,19 @@ import type {
   LightSource,
   LightingState,
   LosState,
+  MapObject,
+  MapPing,
   PaintObject,
   PaintState,
+  PendingAmbientZone,
   Pf1eCharacter,
   Pf1eSize,
   Point,
   RulesConfig,
   SceneAutomation,
+  SpellTemplate,
+  SpellTemplateKind,
+  SyncedCombatState,
   Token,
   ToolMode,
   User,
@@ -42,6 +49,13 @@ export const grid: GridState = {
 };
 
 export const camera: CameraState = { x: 0, y: 0, zoom: 1 };
+
+export const combatState: SyncedCombatState = {
+  started: false,
+  round: 0,
+  activeKey: null,
+  entries: [],
+};
 
 export const fog: FogState = {
   enabled: false,
@@ -102,6 +116,7 @@ export const lighting: LightingState = {
   enabled: false,
   ambient: 'darkness',
   visionMode: 'normal',
+  zones: [],
 };
 
 export const lights: LightSource[] = [];
@@ -111,6 +126,9 @@ export const tokens: Token[] = [];
 export const walls: WallSegment[] = [];
 export const paintObjects: PaintObject[] = [];
 export const automations: SceneAutomation[] = [];
+export const mapObjects: MapObject[] = [];
+export const spellTemplates: SpellTemplate[] = [];
+export const activePings: MapPing[] = [];
 export const automationAssets: AutomationAsset[] = [];
 export const activeVfx: ActiveVfxInstance[] = [];
 
@@ -185,8 +203,29 @@ export interface AppRuntime {
   selectedPaintObjectId: number | null;
   selectedWallId: number | null;
   selectedLightId: number | null;
+  selectedAmbientZoneId: number | null;
   selectedAutomationId: number | null;
+  selectedMapObjectId: number | null;
+  selectedTemplateId: number | null;
+  aoeSizeFt: number;
+  pendingTemplateDraft: {
+    kind: SpellTemplateKind;
+    x: number;
+    y: number;
+    angleRad: number;
+    sizeFt: number;
+    dragging: boolean;
+  } | null;
+  testFiringAutomationIds: Set<number>;
   pendingLight: LightPreset | null;
+  pendingAmbientZone: PendingAmbientZone | null;
+  draftAmbientZone: DraftAmbientZone | null;
+  pendingMapObject: {
+    name: string;
+    assetUrl: string;
+    mediaKind: 'image' | 'video';
+    handoutId?: number | null;
+  } | null;
   pendingAutomationDraft: {
     shapeKind: AutomationShapeKind;
     startWorld: Point | null;
@@ -398,8 +437,17 @@ export const runtime: AppRuntime = {
   selectedPaintObjectId: null,
   selectedWallId: null,
   selectedLightId: null,
+  selectedAmbientZoneId: null,
   selectedAutomationId: null,
+  selectedMapObjectId: null,
+  selectedTemplateId: null,
+  aoeSizeFt: 20,
+  pendingTemplateDraft: null,
+  testFiringAutomationIds: new Set<number>(),
   pendingLight: null,
+  pendingAmbientZone: null,
+  draftAmbientZone: null,
+  pendingMapObject: null,
   pendingAutomationDraft: null,
   cameraShake: null,
   cursorWorldPos: null,

@@ -17,11 +17,17 @@ import type { PaintObject, Point } from '../types';
 
 const MAX_HISTORY = 25;
 interface HistoryEntry {
-  image: ImageData;
+  image: ImageData | null;
   objects: PaintObject[];
 }
 const undoStack: HistoryEntry[] = [];
 const redoStack: HistoryEntry[] = [];
+
+export function resetPaintHistory(): void {
+  undoStack.length = 0;
+  redoStack.length = 0;
+  notifyHistory();
+}
 
 export function canUndoPaint(): boolean {
   return undoStack.length > 0;
@@ -74,14 +80,12 @@ export function loadPaintObjectsLocal(sceneId: number): void {
   }
 }
 
-export function pushPaintHistory(): void {
+export function pushPaintHistory(includeRaster = false): void {
   try {
-    const snap = paintCtx.getImageData(
-      0,
-      0,
-      paintCanvas.width,
-      paintCanvas.height
-    );
+    const snap =
+      includeRaster && paintCanvas.width > 0 && paintCanvas.height > 0
+        ? paintCtx.getImageData(0, 0, paintCanvas.width, paintCanvas.height)
+        : null;
     undoStack.push({ image: snap, objects: cloneObjects(paintObjects) });
     if (undoStack.length > MAX_HISTORY) undoStack.shift();
     redoStack.length = 0;
@@ -102,14 +106,13 @@ export function markPaintChanged(): void {
 export function undoPaint(): void {
   const prev = undoStack.pop();
   if (!prev) return;
-  const current = paintCtx.getImageData(
-    0,
-    0,
-    paintCanvas.width,
-    paintCanvas.height
-  );
+  const current = prev.image
+    ? paintCtx.getImageData(0, 0, paintCanvas.width, paintCanvas.height)
+    : null;
   redoStack.push({ image: current, objects: cloneObjects(paintObjects) });
-  paintCtx.putImageData(prev.image, 0, 0);
+  if (prev.image) {
+    paintCtx.putImageData(prev.image, 0, 0);
+  }
   paintObjects.length = 0;
   paintObjects.push(...prev.objects);
   runtime.selectedPaintObjectId = null;
@@ -120,14 +123,13 @@ export function undoPaint(): void {
 export function redoPaint(): void {
   const next = redoStack.pop();
   if (!next) return;
-  const current = paintCtx.getImageData(
-    0,
-    0,
-    paintCanvas.width,
-    paintCanvas.height
-  );
+  const current = next.image
+    ? paintCtx.getImageData(0, 0, paintCanvas.width, paintCanvas.height)
+    : null;
   undoStack.push({ image: current, objects: cloneObjects(paintObjects) });
-  paintCtx.putImageData(next.image, 0, 0);
+  if (next.image) {
+    paintCtx.putImageData(next.image, 0, 0);
+  }
   paintObjects.length = 0;
   paintObjects.push(...next.objects);
   runtime.selectedPaintObjectId = null;
@@ -135,79 +137,290 @@ export function redoPaint(): void {
   markPaintChanged();
 }
 
+function renderSinglePaintObject(
+  target: CanvasRenderingContext2D,
+  obj: PaintObject
+): void {
+  target.save();
+  target.globalAlpha = obj.hiddenFromPlayers ? obj.opacity * 0.42 : obj.opacity;
+
+  if (obj.rotation) {
+    const b = getPaintObjectBounds(obj);
+    const cx = b.x + b.w / 2;
+    const cy = b.y + b.h / 2;
+    target.translate(cx, cy);
+    target.rotate(obj.rotation);
+    target.translate(-cx, -cy);
+  }
+
+  if (obj.type === 'brush') {
+    if (obj.points.length === 1) {
+      target.fillStyle = obj.color;
+      target.beginPath();
+      target.arc(obj.points[0].x, obj.points[0].y, obj.size / 2, 0, Math.PI * 2);
+      target.fill();
+    } else if (obj.points.length > 1) {
+      target.strokeStyle = obj.color;
+      target.lineWidth = obj.size;
+      target.lineCap = 'round';
+      target.lineJoin = 'round';
+      target.beginPath();
+      target.moveTo(obj.points[0].x, obj.points[0].y);
+      for (let i = 1; i < obj.points.length; i++) {
+        target.lineTo(obj.points[i].x, obj.points[i].y);
+      }
+      target.stroke();
+    }
+  } else if (obj.type === 'line') {
+    target.strokeStyle = obj.color;
+    target.lineWidth = obj.size;
+    target.lineCap = 'round';
+    target.beginPath();
+    target.moveTo(obj.x1, obj.y1);
+    target.lineTo(obj.x2, obj.y2);
+    target.stroke();
+  } else if (obj.type === 'rect' || obj.type === 'ellipse') {
+    target.strokeStyle = obj.color;
+    target.fillStyle = obj.fillMode === 'fill' ? obj.color : obj.secondaryColor;
+    target.lineWidth = obj.size;
+    target.lineJoin = 'round';
+    target.beginPath();
+    if (obj.type === 'rect') {
+      target.rect(obj.x, obj.y, obj.w, obj.h);
+    } else {
+      target.ellipse(
+        obj.x + obj.w / 2,
+        obj.y + obj.h / 2,
+        Math.max(0.5, obj.w / 2),
+        Math.max(0.5, obj.h / 2),
+        0,
+        0,
+        Math.PI * 2
+      );
+    }
+    if (obj.fillMode === 'fill' || obj.fillMode === 'both') target.fill();
+    if (obj.fillMode === 'outline' || obj.fillMode === 'both') target.stroke();
+  } else if (obj.type === 'text') {
+    target.fillStyle = obj.color;
+    target.font = `bold ${obj.fontSize}px system-ui, sans-serif`;
+    target.textBaseline = 'top';
+    target.fillText(obj.text, obj.x, obj.y);
+  }
+
+  target.restore();
+}
+
 // --- Paint Object Rendering & Hit Testing ---
 export function renderPaintObjectsToCtx(target: CanvasRenderingContext2D): void {
   const isGm = isEffectiveGmMapView();
   for (const obj of paintObjects) {
     if (!isGm && obj.hiddenFromPlayers) continue;
-    target.save();
-    target.globalAlpha = obj.hiddenFromPlayers ? obj.opacity * 0.42 : obj.opacity;
-
-    if (obj.rotation) {
-      const b = getPaintObjectBounds(obj);
-      const cx = b.x + b.w / 2;
-      const cy = b.y + b.h / 2;
-      target.translate(cx, cy);
-      target.rotate(obj.rotation);
-      target.translate(-cx, -cy);
-    }
-
-    if (obj.type === 'brush') {
-      if (obj.points.length === 1) {
-        target.fillStyle = obj.color;
-        target.beginPath();
-        target.arc(obj.points[0].x, obj.points[0].y, obj.size / 2, 0, Math.PI * 2);
-        target.fill();
-      } else if (obj.points.length > 1) {
-        target.strokeStyle = obj.color;
-        target.lineWidth = obj.size;
-        target.lineCap = 'round';
-        target.lineJoin = 'round';
-        target.beginPath();
-        target.moveTo(obj.points[0].x, obj.points[0].y);
-        for (let i = 1; i < obj.points.length; i++) {
-          target.lineTo(obj.points[i].x, obj.points[i].y);
-        }
-        target.stroke();
-      }
-    } else if (obj.type === 'line') {
-      target.strokeStyle = obj.color;
-      target.lineWidth = obj.size;
-      target.lineCap = 'round';
-      target.beginPath();
-      target.moveTo(obj.x1, obj.y1);
-      target.lineTo(obj.x2, obj.y2);
-      target.stroke();
-    } else if (obj.type === 'rect' || obj.type === 'ellipse') {
-      target.strokeStyle = obj.color;
-      target.fillStyle = obj.fillMode === 'fill' ? obj.color : obj.secondaryColor;
-      target.lineWidth = obj.size;
-      target.lineJoin = 'round';
-      target.beginPath();
-      if (obj.type === 'rect') {
-        target.rect(obj.x, obj.y, obj.w, obj.h);
-      } else {
-        target.ellipse(
-          obj.x + obj.w / 2,
-          obj.y + obj.h / 2,
-          Math.max(0.5, obj.w / 2),
-          Math.max(0.5, obj.h / 2),
-          0,
-          0,
-          Math.PI * 2
-        );
-      }
-      if (obj.fillMode === 'fill' || obj.fillMode === 'both') target.fill();
-      if (obj.fillMode === 'outline' || obj.fillMode === 'both') target.stroke();
-    } else if (obj.type === 'text') {
-      target.fillStyle = obj.color;
-      target.font = `bold ${obj.fontSize}px system-ui, sans-serif`;
-      target.textBaseline = 'top';
-      target.fillText(obj.text, obj.x, obj.y);
-    }
-
-    target.restore();
+    renderSinglePaintObject(target, obj);
   }
+}
+
+/**
+ * Rasterizes all player-visible vector paint objects onto the shared paintCanvas
+ * so pixel operations (Erase brush, Flood Fill) work seamlessly across all strokes,
+ * shapes, text, and prior fills without leaking GM-hidden paint objects.
+ */
+function flattenVisiblePaintObjectsToCanvas(): void {
+  if (paintObjects.length === 0) return;
+  const remaining: PaintObject[] = [];
+  paintCtx.save();
+  paintCtx.globalCompositeOperation = 'source-over';
+  for (const obj of paintObjects) {
+    if (obj.hiddenFromPlayers) {
+      remaining.push(obj);
+    } else {
+      renderSinglePaintObject(paintCtx, obj);
+      if (runtime.selectedPaintObjectId === obj.id) {
+        runtime.selectedPaintObjectId = null;
+      }
+    }
+  }
+  paintCtx.restore();
+  paintObjects.length = 0;
+  paintObjects.push(...remaining);
+}
+
+function hexToRgba(hex: string, opacity: number): [number, number, number, number] {
+  const cleaned = hex.replace('#', '').trim();
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  if (cleaned.length === 3) {
+    r = parseInt(cleaned[0] + cleaned[0], 16);
+    g = parseInt(cleaned[1] + cleaned[1], 16);
+    b = parseInt(cleaned[2] + cleaned[2], 16);
+  } else if (cleaned.length >= 6) {
+    r = parseInt(cleaned.slice(0, 2), 16);
+    g = parseInt(cleaned.slice(2, 4), 16);
+    b = parseInt(cleaned.slice(4, 6), 16);
+  }
+  const a = Math.max(0, Math.min(255, Math.round(opacity * 255)));
+  return [
+    Number.isFinite(r) ? r : 0,
+    Number.isFinite(g) ? g : 0,
+    Number.isFinite(b) ? b : 0,
+    a,
+  ];
+}
+
+function eraseDotOnCanvas(x: number, y: number, size: number): void {
+  paintCtx.save();
+  paintCtx.globalCompositeOperation = 'destination-out';
+  paintCtx.fillStyle = '#000000';
+  paintCtx.beginPath();
+  paintCtx.arc(x, y, Math.max(0.5, size / 2), 0, Math.PI * 2);
+  paintCtx.fill();
+  paintCtx.restore();
+}
+
+function eraseSegmentOnCanvas(
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  size: number
+): void {
+  paintCtx.save();
+  paintCtx.globalCompositeOperation = 'destination-out';
+  paintCtx.strokeStyle = '#000000';
+  paintCtx.lineWidth = Math.max(1, size);
+  paintCtx.lineCap = 'round';
+  paintCtx.lineJoin = 'round';
+  paintCtx.beginPath();
+  paintCtx.moveTo(x1, y1);
+  paintCtx.lineTo(x2, y2);
+  paintCtx.stroke();
+  paintCtx.restore();
+}
+
+function floodFillAt(wx: number, wy: number, colorHex: string): void {
+  const w = paintCanvas.width;
+  const h = paintCanvas.height;
+  if (w <= 0 || h <= 0) return;
+
+  const sx = Math.floor(wx);
+  const sy = Math.floor(wy);
+  if (sx < 0 || sy < 0 || sx >= w || sy >= h) return;
+
+  commitFloatingSelection();
+  pushPaintHistory(true);
+  flattenVisiblePaintObjectsToCanvas();
+
+  const img = paintCtx.getImageData(0, 0, w, h);
+  const data = img.data;
+  const startIdx = (sy * w + sx) * 4;
+  const sr = data[startIdx];
+  const sg = data[startIdx + 1];
+  const sb = data[startIdx + 2];
+  const sa = data[startIdx + 3];
+
+  const [tr, tg, tb, ta] = hexToRgba(colorHex, paintState.opacity);
+
+  // Already filled with the target color — revert history snapshot and skip
+  if (
+    Math.abs(sr - tr) <= 2 &&
+    Math.abs(sg - tg) <= 2 &&
+    Math.abs(sb - tb) <= 2 &&
+    Math.abs(sa - ta) <= 2
+  ) {
+    const prev = undoStack.pop();
+    if (prev) {
+      if (prev.image) paintCtx.putImageData(prev.image, 0, 0);
+      paintObjects.length = 0;
+      paintObjects.push(...prev.objects);
+      notifyHistory();
+    }
+    return;
+  }
+
+  const startIsTransparent = sa <= 16;
+  const COLOR_TOL = 36;
+  const ALPHA_TOL = 48;
+  const TRANSPARENT_EDGE_MAX_A = 64;
+
+  const matches = (pixelIndex: number): boolean => {
+    const off = pixelIndex * 4;
+    const a = data[off + 3];
+    if (startIsTransparent) {
+      return a <= TRANSPARENT_EDGE_MAX_A;
+    }
+    if (a <= 16) return false;
+    return (
+      Math.abs(data[off] - sr) <= COLOR_TOL &&
+      Math.abs(data[off + 1] - sg) <= COLOR_TOL &&
+      Math.abs(data[off + 2] - sb) <= COLOR_TOL &&
+      Math.abs(a - sa) <= ALPHA_TOL
+    );
+  };
+
+  const visited = new Uint8Array(w * h);
+  const stack: number[] = [sx, sy];
+
+  while (stack.length > 0) {
+    const y = stack.pop()!;
+    const x = stack.pop()!;
+    const rowStart = y * w;
+    if (visited[rowStart + x] || !matches(rowStart + x)) continue;
+
+    let left = x;
+    while (left > 0 && !visited[rowStart + left - 1] && matches(rowStart + left - 1)) {
+      left--;
+    }
+
+    let right = x;
+    while (
+      right < w - 1 &&
+      !visited[rowStart + right + 1] &&
+      matches(rowStart + right + 1)
+    ) {
+      right++;
+    }
+
+    for (let px = left; px <= right; px++) {
+      const pIdx = rowStart + px;
+      visited[pIdx] = 1;
+      const off = pIdx * 4;
+      data[off] = tr;
+      data[off + 1] = tg;
+      data[off + 2] = tb;
+      data[off + 3] = ta;
+    }
+
+    if (y > 0) {
+      const upRow = (y - 1) * w;
+      let inSpan = false;
+      for (let px = left; px <= right; px++) {
+        const ok = !visited[upRow + px] && matches(upRow + px);
+        if (ok && !inSpan) {
+          stack.push(px, y - 1);
+          inSpan = true;
+        } else if (!ok) {
+          inSpan = false;
+        }
+      }
+    }
+
+    if (y < h - 1) {
+      const downRow = (y + 1) * w;
+      let inSpan = false;
+      for (let px = left; px <= right; px++) {
+        const ok = !visited[downRow + px] && matches(downRow + px);
+        if (ok && !inSpan) {
+          stack.push(px, y + 1);
+          inSpan = true;
+        } else if (!ok) {
+          inSpan = false;
+        }
+      }
+    }
+  }
+
+  paintCtx.putImageData(img, 0, 0);
+  markPaintChanged();
 }
 
 export function getPaintObjectBounds(obj: PaintObject): {
@@ -217,6 +430,9 @@ export function getPaintObjectBounds(obj: PaintObject): {
   h: number;
 } {
   if (obj.type === 'brush') {
+    if (obj.points.length === 0) {
+      return { x: 0, y: 0, w: 4, h: 4 };
+    }
     let minX = Infinity;
     let minY = Infinity;
     let maxX = -Infinity;
@@ -408,7 +624,7 @@ function drawSelectionPreview(): void {
 
 export function deletePaintSelection(): boolean {
   if (selection) {
-    pushPaintHistory();
+    pushPaintHistory(true);
     const sx1 = selection.x;
     const sy1 = selection.y;
     const sx2 = selection.x + selection.w;
@@ -477,7 +693,7 @@ export function copyPaintSelection(): void {
 export function pastePaintSelection(): void {
   if (!clipboardBuffer) return;
   commitFloatingSelection();
-  pushPaintHistory();
+  pushPaintHistory(true);
   const cx = Math.round(
     (window.innerWidth / 2 - camera.x) / camera.zoom - clipboardBuffer.width / 2
   );
@@ -586,6 +802,8 @@ interface PaintSession {
 
 let activeSession: PaintSession | null = null;
 
+let activeTextInput: HTMLInputElement | null = null;
+
 function openTextPrompt(
   wx: number,
   wy: number,
@@ -593,26 +811,39 @@ function openTextPrompt(
   sy: number,
   color: string
 ): void {
+  if (activeTextInput) {
+    activeTextInput.blur();
+    activeTextInput = null;
+  }
+
   const input = document.createElement('input');
   input.type = 'text';
   input.placeholder = 'Type & Enter...';
   input.style.position = 'fixed';
   input.style.left = `${sx}px`;
   input.style.top = `${sy}px`;
-  input.style.zIndex = '999';
-  input.style.background = 'rgba(15, 23, 42, 0.9)';
+  input.style.zIndex = '5000';
+  input.style.minWidth = '140px';
+  input.style.background = 'rgba(15, 23, 42, 0.92)';
   input.style.color = color;
   input.style.border = '1px solid #facc15';
   input.style.borderRadius = '4px';
+  input.style.outline = 'none';
   input.style.padding = '4px 8px';
-  input.style.font = `bold ${paintState.fontSize}px system-ui, sans-serif`;
+  const displayFontSize = Math.max(
+    12,
+    Math.min(144, Math.round(paintState.fontSize * camera.zoom))
+  );
+  input.style.font = `bold ${displayFontSize}px system-ui, sans-serif`;
   document.body.appendChild(input);
-  input.focus();
+  activeTextInput = input;
 
   let committed = false;
+  let readyForBlur = false;
   const commit = () => {
     if (committed) return;
     committed = true;
+    if (activeTextInput === input) activeTextInput = null;
     const text = input.value;
     input.remove();
     if (!text.trim()) return;
@@ -630,14 +861,31 @@ function openTextPrompt(
     markPaintChanged();
   };
 
+  input.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+  input.addEventListener('mousedown', (ev) => ev.stopPropagation());
   input.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Enter') commit();
-    if (ev.key === 'Escape') {
+    ev.stopPropagation();
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      commit();
+    } else if (ev.key === 'Escape') {
+      ev.preventDefault();
       committed = true;
+      if (activeTextInput === input) activeTextInput = null;
       input.remove();
     }
   });
-  input.addEventListener('blur', commit);
+  input.addEventListener('blur', () => {
+    if (!readyForBlur) return;
+    commit();
+  });
+
+  // Defer focus + blur arming past the initiating pointerdown/mousedown cycle
+  requestAnimationFrame(() => {
+    if (committed) return;
+    input.focus();
+    readyForBlur = true;
+  });
 }
 
 export function handlePaintPointerDown(e: PointerEvent, world: Point): void {
@@ -647,8 +895,36 @@ export function handlePaintPointerDown(e: PointerEvent, world: Point): void {
     : paintState.primaryColor;
 
   if (paintState.tool === 'text') {
+    e.preventDefault();
     commitFloatingSelection();
     openTextPrompt(world.x, world.y, e.clientX, e.clientY, primary);
+    return;
+  }
+
+  if (paintState.tool === 'fill') {
+    floodFillAt(world.x, world.y, primary);
+    return;
+  }
+
+  if (paintState.tool === 'erase') {
+    commitFloatingSelection();
+    pushPaintHistory(true);
+    flattenVisiblePaintObjectsToCanvas();
+    eraseDotOnCanvas(world.x, world.y, paintState.size);
+    draw();
+    activeSession = {
+      pointerId: e.pointerId,
+      lastX: world.x,
+      lastY: world.y,
+      startX: world.x,
+      startY: world.y,
+      secondary,
+      shiftKey: e.shiftKey,
+      movingSelection: false,
+      moveOrigX: 0,
+      moveOrigY: 0,
+      brushObj: null,
+    };
     return;
   }
 
@@ -661,7 +937,7 @@ export function handlePaintPointerDown(e: PointerEvent, world: Point): void {
       world.y <= selection.y + selection.h
     ) {
       if (!floatingBuffer) {
-        pushPaintHistory();
+        pushPaintHistory(true);
         const buf = document.createElement('canvas');
         buf.width = Math.max(1, Math.round(selection.w));
         buf.height = Math.max(1, Math.round(selection.h));
@@ -773,6 +1049,20 @@ export function handlePaintPointerMove(e: PointerEvent, world: Point): void {
       };
       drawSelectionPreview();
     }
+    return;
+  }
+
+  if (paintState.tool === 'erase') {
+    eraseSegmentOnCanvas(
+      activeSession.lastX,
+      activeSession.lastY,
+      world.x,
+      world.y,
+      paintState.size
+    );
+    activeSession.lastX = world.x;
+    activeSession.lastY = world.y;
+    draw();
     return;
   }
 
@@ -905,7 +1195,7 @@ export function handlePaintPointerUp(_e: PointerEvent, world: Point): void {
 // --- Image Operations ---
 export function clearPaintCanvas(): void {
   commitFloatingSelection();
-  pushPaintHistory();
+  pushPaintHistory(true);
   paintCtx.clearRect(0, 0, paintCanvas.width, paintCanvas.height);
   paintObjects.length = 0;
   runtime.selectedPaintObjectId = null;

@@ -1,6 +1,6 @@
 import type { IncomingMessage, Server as HttpServer } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
-import { getSessionUser, type AuthUser, type UserRole } from './auth.js';
+import { getSessionUser, parseCookies, type AuthUser, type UserRole } from './auth.js';
 import { db, recordAuditLog } from './db.js';
 
 export interface ServerToken {
@@ -13,6 +13,7 @@ export interface ServerToken {
   color: string;
   label: string;
   size?: number;
+  rotation?: number;
   vision?: string | null;
   hidden?: boolean;
   avatarUrl?: string | null;
@@ -40,6 +41,25 @@ export interface ServerWall {
   version: number;
 }
 
+export interface ServerCombatEntry {
+  key: string;
+  label: string;
+  tokenIds: number[];
+  characterId?: number | null;
+  init: number | null;
+  hp?: number | null;
+  maxHp?: number | null;
+  conditions?: string[];
+  hidden?: boolean;
+}
+
+export interface ServerCombatState {
+  started: boolean;
+  round: number;
+  activeKey: string | null;
+  entries: ServerCombatEntry[];
+}
+
 export interface ServerSceneState {
   id: number;
   campaignId: number;
@@ -60,12 +80,28 @@ export interface ServerSceneState {
   camera: { x: number; y: number; zoom: number };
   fog: { enabled: boolean; peek: boolean; brushSize: number };
   los: { enabled: boolean; peek: boolean; wallSnap?: boolean };
-  lighting: { enabled: boolean; ambient: 'bright' | 'normal' | 'dim' | 'darkness' };
+  lighting: {
+    enabled: boolean;
+    ambient: 'bright' | 'normal' | 'dim' | 'darkness';
+    zones?: Array<{
+      id: number;
+      name: string;
+      shape: 'rect' | 'circle';
+      ambient: 'bright' | 'normal' | 'dim' | 'darkness';
+      enabled: boolean;
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+    }>;
+  };
   tokens: ServerToken[];
   walls: ServerWall[];
   paintObjects: unknown[];
   lights: unknown[];
   automations: unknown[];
+  mapObjects: unknown[];
+  combat: ServerCombatState;
 }
 
 export type SyncDeltaOp =
@@ -75,6 +111,7 @@ export type SyncDeltaOp =
       x: number;
       y: number;
       size?: number;
+      rotation?: number;
       version: number;
     }
   | { type: 'token:add'; token: ServerToken }
@@ -108,11 +145,22 @@ export type SyncDeltaOp =
   | { type: 'door:toggle'; id: number; open: boolean; version: number }
   | { type: 'paint:sync'; paintObjects: unknown[] }
   | { type: 'lights:sync'; lights: unknown[] }
+  | { type: 'combat:sync'; combat: ServerCombatState }
+  | {
+      type: 'camera:focus';
+      x: number;
+      y: number;
+      zoom?: number;
+      targetRole?: 'all' | 'player' | 'gm';
+    }
+  | { type: 'templates:sync'; templates: unknown[] }
+  | { type: 'map:ping'; x: number; y: number; color: string; label: string }
   | { type: 'automations:sync'; automations: unknown[] }
+  | { type: 'objects:sync'; mapObjects: unknown[] }
   | { type: 'automation:event'; payload: Record<string, unknown> }
   | {
       type: 'lighting:update';
-      lighting: { enabled: boolean; ambient: 'bright' | 'normal' | 'dim' | 'darkness' };
+      lighting: ServerSceneState['lighting'];
     }
   | { type: 'grid:update'; grid: ServerSceneState['grid'] }
   | { type: 'fog:update'; fog: ServerSceneState['fog'] }
@@ -151,10 +199,21 @@ interface LoggedDelta {
   actorId: number;
 }
 
+export interface CampaignEventEntry {
+  eventId: number;
+  seq: number;
+  sceneId: number;
+  actorId: number;
+  timestamp: string;
+  op: SyncDeltaOp;
+}
+
 interface CampaignRuntime {
   campaignId: number;
   activeScene: ServerSceneState | null;
   deltaLog: LoggedDelta[];
+  eventLog: CampaignEventEntry[];
+  nextEventId: number;
   currentSeq: number;
   dirtyMeta: boolean;
   dirtyTokens: boolean;
@@ -163,6 +222,7 @@ interface CampaignRuntime {
 }
 
 const MAX_DELTA_LOG = 300;
+const MAX_EVENT_LOG = 250;
 const campaignRuntimes = new Map<number, CampaignRuntime>();
 
 function getCampaignRuntime(campaignId: number): CampaignRuntime {
@@ -172,6 +232,8 @@ function getCampaignRuntime(campaignId: number): CampaignRuntime {
       campaignId,
       activeScene: null,
       deltaLog: [],
+      eventLog: [],
+      nextEventId: 1,
       currentSeq: 1,
       dirtyMeta: false,
       dirtyTokens: false,
@@ -181,6 +243,25 @@ function getCampaignRuntime(campaignId: number): CampaignRuntime {
     campaignRuntimes.set(campaignId, rt);
   }
   return rt;
+}
+
+export function markCampaignSceneDirty(
+  campaignId: number,
+  flags: { meta?: boolean; tokens?: boolean; walls?: boolean }
+): void {
+  const rt = getCampaignRuntime(campaignId);
+  if (flags.meta) rt.dirtyMeta = true;
+  if (flags.tokens) rt.dirtyTokens = true;
+  if (flags.walls) rt.dirtyWalls = true;
+  scheduleAuthoritativeFlush(rt);
+}
+
+export function getCampaignEvents(
+  campaignId: number,
+  sinceEventId = 0
+): CampaignEventEntry[] {
+  const rt = getCampaignRuntime(campaignId);
+  return rt.eventLog.filter((e) => e.eventId > sinceEventId);
 }
 
 function isAllowPlayerDoorsEnabled(campaignId: number): boolean {
@@ -207,17 +288,17 @@ export function loadSceneFromDb(
 
   const query = sceneId
     ? `SELECT id, campaign_id, name, version, grid_json, camera_json, fog_json, los_json,
-              paint_objects_json, lighting_json, lights_json, automations_json,
-              (map_blob IS NOT NULL) AS has_map,
-              (fog_blob IS NOT NULL) AS has_fog,
-              (paint_blob IS NOT NULL) AS has_paint,
+              paint_objects_json, lighting_json, lights_json, automations_json, map_objects_json, combat_json,
+              (map_storage_path IS NOT NULL OR map_blob IS NOT NULL) AS has_map,
+              (fog_storage_path IS NOT NULL OR fog_blob IS NOT NULL) AS has_fog,
+              (paint_storage_path IS NOT NULL OR paint_blob IS NOT NULL) AS has_paint,
               updated_at
        FROM scenes WHERE campaign_id = ? AND id = ? LIMIT 1`
     : `SELECT id, campaign_id, name, version, grid_json, camera_json, fog_json, los_json,
-              paint_objects_json, lighting_json, lights_json, automations_json,
-              (map_blob IS NOT NULL) AS has_map,
-              (fog_blob IS NOT NULL) AS has_fog,
-              (paint_blob IS NOT NULL) AS has_paint,
+              paint_objects_json, lighting_json, lights_json, automations_json, map_objects_json, combat_json,
+              (map_storage_path IS NOT NULL OR map_blob IS NOT NULL) AS has_map,
+              (fog_storage_path IS NOT NULL OR fog_blob IS NOT NULL) AS has_fog,
+              (paint_storage_path IS NOT NULL OR paint_blob IS NOT NULL) AS has_paint,
               updated_at
        FROM scenes WHERE campaign_id = ? AND is_active = 1 LIMIT 1`;
 
@@ -237,6 +318,8 @@ export function loadSceneFromDb(
         lighting_json: string;
         lights_json: string;
         automations_json: string;
+        map_objects_json: string;
+        combat_json?: string;
         has_map: number;
         has_fog: number;
         has_paint: number;
@@ -248,10 +331,10 @@ export function loadSceneFromDb(
     row = db
       .prepare(
         `SELECT id, campaign_id, name, version, grid_json, camera_json, fog_json, los_json,
-                paint_objects_json, lighting_json, lights_json, automations_json,
-                (map_blob IS NOT NULL) AS has_map,
-                (fog_blob IS NOT NULL) AS has_fog,
-                (paint_blob IS NOT NULL) AS has_paint,
+                paint_objects_json, lighting_json, lights_json, automations_json, map_objects_json, combat_json,
+                (map_storage_path IS NOT NULL OR map_blob IS NOT NULL) AS has_map,
+                (fog_storage_path IS NOT NULL OR fog_blob IS NOT NULL) AS has_fog,
+                (paint_storage_path IS NOT NULL OR paint_blob IS NOT NULL) AS has_paint,
                 updated_at
          FROM scenes WHERE campaign_id = ? ORDER BY id ASC LIMIT 1`
       )
@@ -263,7 +346,7 @@ export function loadSceneFromDb(
   const tokens = (
     db
       .prepare(
-        'SELECT id, owner_id, controlled_by_json, character_id, x, y, color, label, size, vision, hidden, avatar_url, avatar_x, avatar_y, avatar_zoom, version FROM tokens WHERE scene_id = ? ORDER BY id ASC'
+        'SELECT id, owner_id, controlled_by_json, character_id, x, y, color, label, size, rotation, vision, hidden, avatar_url, avatar_x, avatar_y, avatar_zoom, version FROM tokens WHERE scene_id = ? ORDER BY id ASC'
       )
       .all(row.id) as Array<{
       id: number;
@@ -275,6 +358,7 @@ export function loadSceneFromDb(
       color: string;
       label: string;
       size: number | null;
+      rotation: number | null;
       vision: string | null;
       hidden: number | null;
       avatar_url: string | null;
@@ -295,6 +379,7 @@ export function loadSceneFromDb(
       color: t.color,
       label: t.label,
       ...(t.size ? { size: t.size } : {}),
+      ...(typeof t.rotation === 'number' && t.rotation !== 0 ? { rotation: t.rotation } : {}),
       ...(t.vision ? { vision: t.vision } : {}),
       ...(t.hidden ? { hidden: Boolean(t.hidden) } : {}),
       ...(t.avatar_url ? { avatarUrl: t.avatar_url } : {}),
@@ -367,6 +452,22 @@ export function loadSceneFromDb(
     paintObjects: JSON.parse(row.paint_objects_json || '[]') as unknown[],
     lights: JSON.parse(row.lights_json || '[]') as unknown[],
     automations: JSON.parse(row.automations_json || '[]') as unknown[],
+    mapObjects: JSON.parse(row.map_objects_json || '[]') as unknown[],
+    combat: (() => {
+      try {
+        const parsed = JSON.parse(
+          row.combat_json || '{"started":false,"round":0,"activeKey":null,"entries":[]}'
+        ) as Partial<ServerCombatState>;
+        return {
+          started: Boolean(parsed.started),
+          round: typeof parsed.round === 'number' ? parsed.round : 0,
+          activeKey: typeof parsed.activeKey === 'string' ? parsed.activeKey : null,
+          entries: Array.isArray(parsed.entries) ? parsed.entries : [],
+        };
+      } catch {
+        return { started: false, round: 0, activeKey: null, entries: [] };
+      }
+    })(),
   };
 
   rt.currentSeq = Math.max(rt.currentSeq, rt.activeScene.version);
@@ -383,12 +484,86 @@ export function getAuthoritativeScene(
   return rt.activeScene;
 }
 
+function filterHiddenPaintObjects(list: unknown[]): unknown[] {
+  return list.filter(
+    (obj) =>
+      !(
+        typeof obj === 'object' &&
+        obj !== null &&
+        Boolean((obj as Record<string, unknown>).hiddenFromPlayers)
+      )
+  );
+}
+
+function filterHiddenMapObjects(list: unknown[]): unknown[] {
+  return list.filter(
+    (obj) =>
+      !(
+        typeof obj === 'object' &&
+        obj !== null &&
+        Boolean((obj as Record<string, unknown>).hidden)
+      )
+  );
+}
+
+function filterGmOnlyAutomations(list: unknown[]): unknown[] {
+  return list.filter(
+    (obj) =>
+      !(
+        typeof obj === 'object' &&
+        obj !== null &&
+        (obj as Record<string, unknown>).visibility === 'gm-only'
+      )
+  );
+}
+
+function sanitizeWallForPlayer(w: ServerWall): ServerWall {
+  if (w.type === 'door' && w.secret && !w.revealed) {
+    return { ...w, type: 'wall', secret: false, open: false, revealed: false };
+  }
+  return w;
+}
+
+function filterCombatForPlayer(
+  combat: ServerCombatState,
+  sceneTokens: ServerToken[]
+): ServerCombatState {
+  const hiddenTokenIds = new Set(
+    sceneTokens.filter((t) => t.hidden).map((t) => t.id)
+  );
+  const visibleEntries = combat.entries
+    .filter((e) => {
+      if (e.hidden) return false;
+      if (e.tokenIds.length > 0 && e.tokenIds.every((tid) => hiddenTokenIds.has(tid))) {
+        return false;
+      }
+      return true;
+    })
+    .map((e) => ({
+      ...e,
+      tokenIds: e.tokenIds.filter((tid) => !hiddenTokenIds.has(tid)),
+      hidden: false,
+    }));
+  const activeVisible = visibleEntries.some((e) => e.key === combat.activeKey)
+    ? combat.activeKey
+    : null;
+  return {
+    started: combat.started,
+    round: combat.round,
+    activeKey: activeVisible,
+    entries: visibleEntries,
+  };
+}
+
 export function serializeSceneForRole(
   scene: ServerSceneState,
   role: UserRole
 ): ServerSceneState & { isActive: boolean; seq: number } {
   const rt = getCampaignRuntime(scene.campaignId);
   const isGm = role === 'gm';
+  const rawTokens = isGm
+    ? scene.tokens
+    : scene.tokens.filter((t) => !t.hidden);
   return {
     ...scene,
     isActive: true,
@@ -401,19 +576,57 @@ export function serializeSceneForRole(
       ...scene.los,
       peek: isGm ? scene.los.peek : false,
     },
-    tokens: scene.tokens.map(
+    tokens: rawTokens.map(
       ({ lockUserId: _lu, lockExpiresAt: _le, ...t }) => t
     ),
+    walls: isGm ? scene.walls : scene.walls.map(sanitizeWallForPlayer),
+    paintObjects: isGm
+      ? scene.paintObjects
+      : filterHiddenPaintObjects(scene.paintObjects),
+    mapObjects: isGm
+      ? scene.mapObjects
+      : filterHiddenMapObjects(scene.mapObjects),
+    automations: isGm
+      ? scene.automations
+      : filterGmOnlyAutomations(scene.automations),
+    combat: isGm
+      ? scene.combat
+      : filterCombatForPlayer(scene.combat, scene.tokens),
   };
 }
 
-function sanitizeDeltaForRole(op: SyncDeltaOp, role: UserRole): SyncDeltaOp {
+function sanitizeDeltaForRole(
+  op: SyncDeltaOp,
+  role: UserRole,
+  sceneTokens: ServerToken[] = []
+): SyncDeltaOp {
   if (role === 'gm') return op;
+  if (op.type === 'combat:sync') {
+    return {
+      type: 'combat:sync',
+      combat: filterCombatForPlayer(op.combat, sceneTokens),
+    };
+  }
   if (op.type === 'fog:update') {
     return { type: 'fog:update', fog: { ...op.fog, peek: false } };
   }
   if (op.type === 'los:update') {
     return { type: 'los:update', los: { ...op.los, peek: false } };
+  }
+  if (op.type === 'paint:sync') {
+    return { type: 'paint:sync', paintObjects: filterHiddenPaintObjects(op.paintObjects) };
+  }
+  if (op.type === 'objects:sync') {
+    return { type: 'objects:sync', mapObjects: filterHiddenMapObjects(op.mapObjects) };
+  }
+  if (op.type === 'automations:sync') {
+    return { type: 'automations:sync', automations: filterGmOnlyAutomations(op.automations) };
+  }
+  if (op.type === 'wall:add') {
+    return { type: 'wall:add', wall: sanitizeWallForPlayer(op.wall) };
+  }
+  if (op.type === 'wall:update') {
+    return { type: 'wall:update', wall: sanitizeWallForPlayer(op.wall) };
   }
   return op;
 }
@@ -443,7 +656,7 @@ export function flushAuthoritativeStateNow(campaignId?: number): void {
         `UPDATE scenes
          SET grid_json = ?, camera_json = ?, fog_json = ?, los_json = ?,
              paint_objects_json = ?, lighting_json = ?, lights_json = ?,
-             automations_json = ?,
+             automations_json = ?, map_objects_json = ?, combat_json = ?,
              version = ?, updated_at = ?
          WHERE id = ?`
       ).run(
@@ -455,6 +668,8 @@ export function flushAuthoritativeStateNow(campaignId?: number): void {
         JSON.stringify(scene.lighting),
         JSON.stringify(scene.lights),
         JSON.stringify(scene.automations),
+        JSON.stringify(scene.mapObjects ?? []),
+        JSON.stringify(scene.combat ?? { started: false, round: 0, activeKey: null, entries: [] }),
         scene.version,
         now,
         scene.id
@@ -463,7 +678,7 @@ export function flushAuthoritativeStateNow(campaignId?: number): void {
       if (rt.dirtyTokens) {
         db.prepare('DELETE FROM tokens WHERE scene_id = ?').run(scene.id);
         const ins = db.prepare(
-          'INSERT INTO tokens (id, scene_id, owner_id, controlled_by_json, character_id, x, y, color, label, size, vision, hidden, avatar_url, avatar_x, avatar_y, avatar_zoom, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+          'INSERT INTO tokens (id, scene_id, owner_id, controlled_by_json, character_id, x, y, color, label, size, rotation, vision, hidden, avatar_url, avatar_x, avatar_y, avatar_zoom, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
         );
         for (const t of scene.tokens) {
           ins.run(
@@ -479,6 +694,9 @@ export function flushAuthoritativeStateNow(campaignId?: number): void {
             t.color,
             t.label,
             t.size ?? null,
+            typeof t.rotation === 'number' && Number.isFinite(t.rotation)
+              ? t.rotation
+              : 0,
             t.vision ?? null,
             t.hidden ? 1 : 0,
             t.avatarUrl ?? null,
@@ -538,6 +756,7 @@ interface ConnectedClient {
   ws: WebSocket;
   user: AuthUser;
   campaignId: number;
+  sessionToken: string | null;
   msgTimestamps: number[];
   isAlive: boolean;
 }
@@ -548,13 +767,26 @@ export function broadcastDelta(
   campaignId: number,
   op: SyncDeltaOp,
   actorId: number,
-  excludeWs?: WebSocket
+  excludeWs?: WebSocket,
+  ackMeta?: { reqId?: unknown; version?: number }
 ): number {
   const rt = getCampaignRuntime(campaignId);
+  const EPHEMERAL_OPS = new Set([
+    'map:ping',
+    'camera:focus',
+    'templates:sync',
+    'chat:message',
+    'handout:launch',
+    'handout:close',
+    'handout:updated',
+    'automation:event',
+  ]);
+  const isEphemeral = EPHEMERAL_OPS.has(op.type);
+
   const scene = getAuthoritativeScene(campaignId);
   const sceneId = scene?.id ?? 0;
   rt.currentSeq++;
-  if (scene) {
+  if (scene && !isEphemeral) {
     scene.version = rt.currentSeq;
     rt.dirtyMeta = true;
   }
@@ -562,6 +794,18 @@ export function broadcastDelta(
   rt.deltaLog.push({ seq: rt.currentSeq, sceneId, op, actorId });
   if (rt.deltaLog.length > MAX_DELTA_LOG) {
     rt.deltaLog.shift();
+  }
+
+  rt.eventLog.push({
+    eventId: rt.nextEventId++,
+    seq: rt.currentSeq,
+    sceneId,
+    actorId,
+    timestamp: new Date().toISOString(),
+    op,
+  });
+  if (rt.eventLog.length > MAX_EVENT_LOG) {
+    rt.eventLog.shift();
   }
 
   for (const client of clients) {
@@ -572,7 +816,30 @@ export function broadcastDelta(
     ) {
       continue;
     }
-    const safeOp = sanitizeDeltaForRole(op, client.user.role);
+    // Suppress deltas targeting hidden tokens for non-GM clients
+    if (client.user.role !== 'gm' && scene) {
+      if (op.type === 'token:add' && op.token.hidden) {
+        continue;
+      }
+      if (
+        (op.type === 'token:move' ||
+          op.type === 'token:color' ||
+          op.type === 'token:rename' ||
+          op.type === 'token:vision' ||
+          op.type === 'token:avatar' ||
+          op.type === 'token:control') &&
+        scene.tokens.find((t) => t.id === op.id)?.hidden
+      ) {
+        continue;
+      }
+    }
+    if (op.type === 'camera:focus') {
+      const targetRole = op.targetRole ?? 'all';
+      if (targetRole !== 'all' && client.user.role !== targetRole) {
+        continue;
+      }
+    }
+    const safeOp = sanitizeDeltaForRole(op, client.user.role, scene?.tokens ?? []);
     client.ws.send(
       JSON.stringify({
         type: 'sync:delta',
@@ -589,10 +856,65 @@ export function broadcastDelta(
       JSON.stringify({
         type: 'sync:ack',
         seq: rt.currentSeq,
+        ...(ackMeta?.reqId !== undefined ? { reqId: ackMeta.reqId } : {}),
+        ...(ackMeta?.version !== undefined ? { version: ackMeta.version } : {}),
       })
     );
   }
 
+  if (!isEphemeral) {
+    scheduleAuthoritativeFlush(rt);
+  }
+  return rt.currentSeq;
+}
+
+export function broadcastTokenHidden(
+  campaignId: number,
+  token: ServerToken,
+  actorId: number
+): number {
+  const rt = getCampaignRuntime(campaignId);
+  const scene = getAuthoritativeScene(campaignId);
+  if (!scene) return rt.currentSeq;
+  const hidden = Boolean(token.hidden);
+  rt.dirtyTokens = true;
+  rt.currentSeq++;
+  scene.version = rt.currentSeq;
+  rt.dirtyMeta = true;
+  const { lockUserId: _lu, lockExpiresAt: _le, ...cleanToken } = token;
+
+  rt.eventLog.push({
+    eventId: rt.nextEventId++,
+    seq: rt.currentSeq,
+    sceneId: scene.id,
+    actorId,
+    timestamp: new Date().toISOString(),
+    op: { type: 'token:hidden', id: token.id, hidden, version: token.version },
+  });
+  if (rt.eventLog.length > MAX_EVENT_LOG) {
+    rt.eventLog.shift();
+  }
+
+  for (const c of clients) {
+    if (c.campaignId !== campaignId || c.ws.readyState !== WebSocket.OPEN) {
+      continue;
+    }
+    const op: SyncDeltaOp =
+      c.user.role === 'gm'
+        ? { type: 'token:hidden', id: token.id, hidden, version: token.version }
+        : hidden
+        ? { type: 'token:delete', id: token.id }
+        : { type: 'token:add', token: cleanToken };
+    c.ws.send(
+      JSON.stringify({
+        type: 'sync:delta',
+        seq: rt.currentSeq,
+        sceneId: scene.id,
+        actorId,
+        op,
+      })
+    );
+  }
   scheduleAuthoritativeFlush(rt);
   return rt.currentSeq;
 }
@@ -633,9 +955,14 @@ export function broadcastSnapshotToAll(campaignId: number): void {
 export function markBlobUpdated(
   campaignId: number,
   layer: 'map' | 'fog' | 'paint',
-  actorId: number
+  actorId: number,
+  sceneId?: number
 ): void {
   const scene = getAuthoritativeScene(campaignId);
+  if (scene && sceneId !== undefined && scene.id !== sceneId) {
+    // Non-active scene updated; do not trigger reload on the active scene
+    return;
+  }
   if (scene) {
     if (layer === 'map') scene.hasMap = true;
     if (layer === 'fog') scene.hasFog = true;
@@ -845,6 +1172,9 @@ function handleClientAction(
     if (typeof msg.size === 'number' && Number.isFinite(msg.size)) {
       token.size = Math.min(1024, Math.max(6, msg.size));
     }
+    if (typeof msg.rotation === 'number' && Number.isFinite(msg.rotation)) {
+      token.rotation = msg.rotation;
+    }
     if (dragging) {
       token.lockUserId = user.id;
       token.lockExpiresAt = now + 2500;
@@ -855,7 +1185,7 @@ function handleClientAction(
     }
     rt.dirtyTokens = true;
 
-    const seq = broadcastDelta(
+    broadcastDelta(
       campaignId,
       {
         type: 'token:move',
@@ -863,21 +1193,13 @@ function handleClientAction(
         x: token.x,
         y: token.y,
         ...(typeof token.size === 'number' ? { size: token.size } : {}),
+        ...(typeof token.rotation === 'number' ? { rotation: token.rotation } : {}),
         version: token.version,
       },
       user.id,
-      client.ws
+      client.ws,
+      dragging ? undefined : { reqId: clientReqId, version: token.version }
     );
-    if (!dragging) {
-      client.ws.send(
-        JSON.stringify({
-          type: 'sync:ack',
-          reqId: clientReqId,
-          seq,
-          version: token.version,
-        })
-      );
-    }
     return;
   }
 
@@ -1213,7 +1535,25 @@ function handleClientAction(
   if (action === 'paint:sync') {
     const list = msg.paintObjects;
     if (!Array.isArray(list)) return;
-    scene.paintObjects = list.slice(0, 2000);
+    const incoming = list.slice(0, 2000);
+    if (!isGm && !user.isAdmin) {
+      // Preserve GM-hidden paint objects so players cannot wipe or alter them
+      const existingHidden = scene.paintObjects.filter(
+        (obj) =>
+          typeof obj === 'object' &&
+          obj !== null &&
+          Boolean((obj as Record<string, unknown>).hiddenFromPlayers)
+      );
+      const playerVisible = incoming.filter(
+        (obj) =>
+          typeof obj === 'object' &&
+          obj !== null &&
+          !Boolean((obj as Record<string, unknown>).hiddenFromPlayers)
+      );
+      scene.paintObjects = [...existingHidden, ...playerVisible].slice(0, 2000);
+    } else {
+      scene.paintObjects = incoming;
+    }
     rt.dirtyMeta = true;
     broadcastDelta(
       campaignId,
@@ -1236,17 +1576,44 @@ function handleClientAction(
     token.hidden = hidden;
     token.version++;
     rt.dirtyTokens = true;
-    broadcastDelta(
-      campaignId,
-      {
-        type: 'token:hidden',
-        id: token.id,
-        hidden,
-        version: token.version,
-      },
-      user.id,
-      client.ws
-    );
+    rt.currentSeq++;
+    scene.version = rt.currentSeq;
+    rt.dirtyMeta = true;
+    const { lockUserId: _lu, lockExpiresAt: _le, ...cleanToken } = token;
+    for (const c of clients) {
+      if (
+        c.campaignId !== campaignId ||
+        c.ws === client.ws ||
+        c.ws.readyState !== WebSocket.OPEN
+      ) {
+        continue;
+      }
+      const op: SyncDeltaOp =
+        c.user.role === 'gm'
+          ? { type: 'token:hidden', id: token.id, hidden, version: token.version }
+          : hidden
+          ? { type: 'token:delete', id: token.id }
+          : { type: 'token:add', token: cleanToken };
+      c.ws.send(
+        JSON.stringify({
+          type: 'sync:delta',
+          seq: rt.currentSeq,
+          sceneId: scene.id,
+          actorId: user.id,
+          op,
+        })
+      );
+    }
+    if (client.ws.readyState === WebSocket.OPEN) {
+      client.ws.send(
+        JSON.stringify({
+          type: 'sync:ack',
+          seq: rt.currentSeq,
+          version: token.version,
+        })
+      );
+    }
+    scheduleAuthoritativeFlush(rt);
     return;
   }
 
@@ -1269,7 +1636,7 @@ function handleClientAction(
     }
     token.version++;
     rt.dirtyTokens = true;
-    const seq = broadcastDelta(
+    broadcastDelta(
       campaignId,
       {
         type: 'token:control',
@@ -1278,20 +1645,17 @@ function handleClientAction(
         version: token.version,
       },
       user.id,
-      client.ws
-    );
-    client.ws.send(
-      JSON.stringify({
-        type: 'sync:ack',
-        reqId: clientReqId,
-        seq,
-        version: token.version,
-      })
+      client.ws,
+      { reqId: clientReqId, version: token.version }
     );
     return;
   }
 
   if (action === 'automations:sync') {
+    if (!isGm && !user.isAdmin) {
+      sendError('FORBIDDEN', 'Only GM can modify scene automations');
+      return;
+    }
     const list = msg.automations;
     if (!Array.isArray(list)) return;
     scene.automations = list.slice(0, 500);
@@ -1305,8 +1669,46 @@ function handleClientAction(
     return;
   }
 
+  if (action === 'objects:sync') {
+    if (!isGm && !user.isAdmin) {
+      sendError('FORBIDDEN', 'Only GM can modify map objects');
+      return;
+    }
+    const list = msg.mapObjects;
+    if (!Array.isArray(list)) return;
+    scene.mapObjects = list.slice(0, 500);
+    rt.dirtyMeta = true;
+    broadcastDelta(
+      campaignId,
+      { type: 'objects:sync', mapObjects: scene.mapObjects },
+      user.id,
+      client.ws
+    );
+    return;
+  }
+
   if (action === 'automation:event') {
-    const payload = (msg.payload ?? {}) as Record<string, unknown>;
+    if (typeof msg.payload !== 'object' || msg.payload === null || Array.isArray(msg.payload)) {
+      return;
+    }
+    const payload = msg.payload as Record<string, unknown>;
+    const evKind =
+      typeof payload.eventKind === 'string'
+        ? payload.eventKind
+        : typeof payload.kind === 'string'
+        ? payload.kind
+        : '';
+    const ALLOWED_EVENT_KINDS = new Set([
+      'vfx',
+      'sfx',
+      'handout',
+      'codex',
+      'camera-shake',
+      'prompt-check',
+    ]);
+    if (!ALLOWED_EVENT_KINDS.has(evKind)) {
+      return;
+    }
     const frame = JSON.stringify({
       type: 'sync:delta',
       seq: 0,
@@ -1314,6 +1716,7 @@ function handleClientAction(
       actorId: user.id,
       op: { type: 'automation:event', payload },
     });
+    if (frame.length > 65536) return;
     for (const c of clients) {
       if (
         c.campaignId !== campaignId ||
@@ -1362,6 +1765,10 @@ function handleClientAction(
   }
 
   if (action === 'lights:sync') {
+    if (!isGm && !user.isAdmin) {
+      sendError('FORBIDDEN', 'Only GM can modify scene lights');
+      return;
+    }
     const list = msg.lights;
     if (!Array.isArray(list)) return;
     scene.lights = list.slice(0, 500);
@@ -1369,6 +1776,62 @@ function handleClientAction(
     broadcastDelta(
       campaignId,
       { type: 'lights:sync', lights: scene.lights },
+      user.id,
+      client.ws
+    );
+    return;
+  }
+
+  if (action === 'combat:sync') {
+    if (!isGm && !user.isAdmin) {
+      sendError('FORBIDDEN', 'Only GM can update combat tracker');
+      return;
+    }
+    const c = msg.combat as Partial<ServerCombatState> | undefined;
+    if (!c || typeof c !== 'object') return;
+    scene.combat = {
+      started: Boolean(c.started),
+      round: typeof c.round === 'number' && Number.isFinite(c.round) ? Math.max(0, Math.floor(c.round)) : 0,
+      activeKey: typeof c.activeKey === 'string' ? c.activeKey : null,
+      entries: Array.isArray(c.entries) ? c.entries.slice(0, 200) : [],
+    };
+    rt.dirtyMeta = true;
+    broadcastDelta(
+      campaignId,
+      { type: 'combat:sync', combat: scene.combat },
+      user.id,
+      client.ws
+    );
+    return;
+  }
+
+  if (action === 'templates:sync') {
+    const list = msg.templates;
+    if (!Array.isArray(list)) return;
+    broadcastDelta(
+      campaignId,
+      { type: 'templates:sync', templates: list.slice(0, 100) },
+      user.id,
+      client.ws
+    );
+    return;
+  }
+
+  if (action === 'map:ping') {
+    const x = Number(msg.x);
+    const y = Number(msg.y);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    const color =
+      typeof msg.color === 'string' && msg.color.length <= 32
+        ? msg.color
+        : '#facc15';
+    const label =
+      typeof msg.label === 'string'
+        ? msg.label.slice(0, 32)
+        : user.displayName || user.username;
+    broadcastDelta(
+      campaignId,
+      { type: 'map:ping', x, y, color, label },
       user.id,
       client.ws
     );
@@ -1390,6 +1853,33 @@ function handleClientAction(
       l.ambient === 'darkness'
     ) {
       scene.lighting.ambient = l.ambient;
+    }
+    if (Array.isArray(l.zones)) {
+      const validAmbients = new Set(['bright', 'normal', 'dim', 'darkness']);
+      scene.lighting.zones = l.zones
+        .filter((z): z is NonNullable<ServerSceneState['lighting']['zones']>[number] =>
+          Boolean(
+            z &&
+              typeof z.id === 'number' &&
+              (z.shape === 'rect' || z.shape === 'circle') &&
+              validAmbients.has(z.ambient) &&
+              typeof z.x === 'number' &&
+              typeof z.y === 'number' &&
+              typeof z.w === 'number' &&
+              typeof z.h === 'number'
+          )
+        )
+        .map((z) => ({
+          id: z.id,
+          name: typeof z.name === 'string' ? z.name.slice(0, 80) : 'Ambient Zone',
+          shape: z.shape,
+          ambient: z.ambient,
+          enabled: z.enabled !== false,
+          x: z.x,
+          y: z.y,
+          w: Math.max(8, z.w),
+          h: Math.max(8, z.h),
+        }));
     }
     rt.dirtyMeta = true;
     broadcastDelta(
@@ -1748,6 +2238,29 @@ function handleClientAction(
   }
 }
 
+export function disconnectUserSockets(
+  userId: number,
+  campaignId?: number,
+  sessionToken?: string
+): void {
+  for (const client of Array.from(clients)) {
+    if (client.user.id !== userId) continue;
+    if (campaignId !== undefined && client.campaignId !== campaignId) continue;
+    if (sessionToken !== undefined && client.sessionToken !== sessionToken) continue;
+    try {
+      client.ws.close(4001, 'Session updated');
+    } catch {
+      client.ws.terminate();
+    }
+    clients.delete(client);
+  }
+}
+
+function isLoopbackHost(host: string): boolean {
+  const h = host.replace(/^\[|\]$/g, '').toLowerCase();
+  return h === 'localhost' || h === '127.0.0.1' || h === '::1';
+}
+
 export function attachRealtimeServer(server: HttpServer): WebSocketServer {
   const wss = new WebSocketServer({ noServer: true });
 
@@ -1756,6 +2269,31 @@ export function attachRealtimeServer(server: HttpServer): WebSocketServer {
     if (!url.startsWith('/api/ws')) {
       socket.destroy();
       return;
+    }
+
+    // Validate Origin header on WebSocket upgrade to prevent CSWSH
+    const originHeader = request.headers.origin;
+    const hostHeader = request.headers.host;
+    if (originHeader && hostHeader) {
+      try {
+        const originUrl = new URL(originHeader);
+        const expectedHost = new URL(`http://${hostHeader}`).hostname
+          .replace(/^\[|\]$/g, '')
+          .toLowerCase();
+        const originHost = originUrl.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+        const sameHost =
+          originHost === expectedHost ||
+          (isLoopbackHost(originHost) && isLoopbackHost(expectedHost));
+        if (!sameHost) {
+          socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+      } catch {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
     }
 
     const user = getSessionUser(request);
@@ -1804,11 +2342,13 @@ export function attachRealtimeServer(server: HttpServer): WebSocketServer {
 
   wss.on(
     'connection',
-    (ws: WebSocket, _req: IncomingMessage, user: AuthUser) => {
+    (ws: WebSocket, req: IncomingMessage, user: AuthUser) => {
+      const cookies = parseCookies(req.headers.cookie);
       const client: ConnectedClient = {
         ws,
         user,
         campaignId: user.campaignId!,
+        sessionToken: cookies.vtt_session ?? null,
         msgTimestamps: [],
         isAlive: true,
       };

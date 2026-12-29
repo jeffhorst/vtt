@@ -10,10 +10,20 @@ import {
 } from './automations/automationEngine';
 import {
   findLightAt,
+  findSpellTemplateAt,
   findTokenAt,
   findWallAt,
+  snapToGridCenter,
+  snapToGridIntersection,
 } from './geometry';
 import { detectGrid } from './gridDetect';
+import {
+  copySelectedMapObject,
+  findMapObjectAt,
+  pasteMapObject,
+  placeMapObjectAt,
+  syncMapObjectsToServer,
+} from './mapObjects';
 import {
   copyPaintSelection,
   deletePaintSelection,
@@ -31,7 +41,9 @@ import {
 import {
   applySceneData,
   clearMapCache,
+  fitMapToViewport,
   flushDirtyBlobsNow,
+  isMapVisibleInViewport,
   loadMapMediaFromBlob,
   restoreState,
   saveActiveSceneCamera,
@@ -48,14 +60,15 @@ import {
   isLightVisibleToPlayers,
   isTokenVisibleToPlayers,
   paintFogDot,
+  findAmbientZoneAt,
   paintFogLine,
   resizeCanvas,
+  resolveDraftAmbientZoneBounds,
 } from './renderer';
 import {
-  MAX_ZOOM,
-  MIN_ZOOM,
   activeDrags,
   activeFogStrokes,
+  activePings,
   activeRulers,
   activeVfx,
   automations,
@@ -78,12 +91,15 @@ import {
   lighting,
   lights,
   los,
+  mapObjects,
   navPointers,
+  paintState,
   rulesConfig,
   runtime,
   saveWallPrefs,
   screenToWorld,
   snapToGrid,
+  spellTemplates,
   tokens,
   walls,
   worldToCell,
@@ -96,6 +112,8 @@ import type {
   HandoutItem,
   LightSource,
   Pf1eCharacter,
+  SpellTemplate,
+  SpellTemplateKind,
   ToolMode,
   WallDrawMode,
   WallSegment,
@@ -145,12 +163,18 @@ import {
   populateAutomationsPanel,
   type AutomationsPanelController,
 } from './ui/automationsPanel';
+import {
+  populateObjectsPanel,
+  type ObjectsPanelController,
+} from './ui/objectsPanel';
 import { createObjectBar, type ObjectBarController } from './ui/objectBar';
 import { createCodexWindow } from './ui/codexWindow';
 import { createHandoutsWindow } from './ui/handoutsWindow';
 import { openAvatarWindow } from './ui/avatarWindow';
 import { openBestiaryPicker } from './ui/bestiaryPicker';
+import { buildCodexSearchQueries } from './pf1e/calc';
 import {
+  closeAllCharacterSheets,
   closeCharacterSheet,
   getLastFocusedCharacterId,
   getOpenCharacter,
@@ -159,6 +183,7 @@ import {
   refreshAllOpenCharacterSheets,
   saveAndRefreshOpenCharacter,
 } from './ui/characterSheet';
+import { pruneUnusedMapObjectMedia } from './mapObjects';
 import { applyThemeColor, getSavedThemeColor } from './ui/theme';
 import {
   PAINT_PALETTE,
@@ -231,21 +256,69 @@ let losToolErase: HTMLButtonElement | undefined;
 let toolsSelectBtn: HTMLButtonElement | undefined;
 let toolsPanBtn: HTMLButtonElement | undefined;
 let toolsRulerBtn: HTMLButtonElement | undefined;
+let toolsConeBtn: HTMLButtonElement | undefined;
+let toolsRadiusBtn: HTMLButtonElement | undefined;
+let toolsLineBtn: HTMLButtonElement | undefined;
+let toolsCubeBtn: HTMLButtonElement | undefined;
+let toolsPingBtn: HTMLButtonElement | undefined;
+let toolsAoeSizeSlider: HTMLInputElement | undefined;
+let toolsAoeSizeVal: HTMLSpanElement | undefined;
+
+function isAoeTool(tool: ToolMode): boolean {
+  return (
+    tool === 'aoe-cone' ||
+    tool === 'aoe-radius' ||
+    tool === 'aoe-line' ||
+    tool === 'aoe-cube'
+  );
+}
+
+function getAoeToolKind(tool: ToolMode): SpellTemplateKind | null {
+  if (tool === 'aoe-cone') return 'cone';
+  if (tool === 'aoe-radius') return 'radius';
+  if (tool === 'aoe-line') return 'line';
+  if (tool === 'aoe-cube') return 'cube';
+  return null;
+}
+
+function snapTemplateOrigin(
+  kind: SpellTemplateKind,
+  sizeFt: number,
+  wx: number,
+  wy: number
+): { x: number; y: number } {
+  const scale = rulesConfig.feetPerSquare || 5;
+  const isOddSquares = Math.round(sizeFt / scale) % 2 === 1;
+  if (kind === 'line' || (kind === 'cube' && isOddSquares)) {
+    return snapToGridCenter(wx, wy);
+  }
+  return snapToGridIntersection(wx, wy);
+}
+
+function emitMapPing(wx: number, wy: number): void {
+  const color = runtime.currentUser?.role === 'gm' ? '#facc15' : '#38bdf8';
+  const label =
+    runtime.currentUser?.displayName || runtime.currentUser?.username || 'Ping';
+  activePings.push({
+    id: Date.now() + Math.floor(Math.random() * 1000),
+    x: wx,
+    y: wy,
+    color,
+    label,
+    createdAt: performance.now(),
+    durationMs: 1800,
+  });
+  sendSyncAction({ action: 'map:ping', x: wx, y: wy, color, label });
+  draw();
+}
+
+function syncTemplatesToServer(): void {
+  sendSyncAction({ action: 'templates:sync', templates: spellTemplates });
+}
 
 function resetView(): void {
-  const dims = getActiveMapDimensions();
-  if (dims && dims.width > 0 && dims.height > 0) {
-    const w = window.innerWidth;
-    const h = window.innerHeight;
-    const scale = Math.min(w / dims.width, h / dims.height);
-    camera.zoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, scale));
-    camera.x = (w - dims.width * camera.zoom) / 2;
-    camera.y = (h - dims.height * camera.zoom) / 2;
-  } else {
-    camera.x = 0;
-    camera.y = 0;
-    camera.zoom = 1;
-  }
+  fitMapToViewport();
+  saveActiveSceneCamera();
   draw();
 }
 
@@ -330,6 +403,7 @@ let paintCtrl: PaintPanelController | undefined;
 let combatCtrl: CombatPanelController | undefined;
 let lightingCtrl: LightingPanelController | undefined;
 let automationsCtrl: AutomationsPanelController | undefined;
+let objectsCtrl: ObjectsPanelController | undefined;
 let objectBar: ObjectBarController | undefined;
 
 function syncUpdatedWalls(list: WallSegment[]): void {
@@ -414,6 +488,14 @@ function syncToolUI(): void {
   toolsSelectBtn?.classList.toggle('active', runtime.activeTool === 'select');
   toolsPanBtn?.classList.toggle('active', runtime.activeTool === 'pan');
   toolsRulerBtn?.classList.toggle('active', runtime.activeTool === 'ruler');
+  toolsConeBtn?.classList.toggle('active', runtime.activeTool === 'aoe-cone');
+  toolsRadiusBtn?.classList.toggle(
+    'active',
+    runtime.activeTool === 'aoe-radius'
+  );
+  toolsLineBtn?.classList.toggle('active', runtime.activeTool === 'aoe-line');
+  toolsCubeBtn?.classList.toggle('active', runtime.activeTool === 'aoe-cube');
+  toolsPingBtn?.classList.toggle('active', runtime.activeTool === 'ping');
   fogToolReveal?.classList.toggle(
     'active',
     runtime.activeTool === 'fog' && fog.tool === 'reveal'
@@ -442,15 +524,41 @@ function syncToolUI(): void {
     runtime.activeTool === 'los-secret-door'
   );
   losToolErase?.classList.toggle('active', runtime.activeTool === 'los-erase');
-  canvas.style.cursor = runtime.activeTool === 'place-light' ? 'none' : '';
+  canvas.style.cursor =
+    runtime.activeTool === 'place-light'
+      ? 'none'
+      : runtime.activeTool === 'paint'
+        ? paintState.tool === 'text'
+          ? 'text'
+          : 'crosshair'
+        : runtime.activeTool === 'place-object' ||
+            runtime.activeTool === 'draw-ambient-zone' ||
+            isAoeTool(runtime.activeTool) ||
+            runtime.activeTool === 'ping'
+          ? 'crosshair'
+          : '';
   if (runtime.activeTool !== 'place-light') {
     runtime.pendingLight = null;
-    if (runtime.activeTool !== 'place-automation') {
+    if (
+      runtime.activeTool !== 'place-automation' &&
+      runtime.activeTool !== 'paint' &&
+      !isAoeTool(runtime.activeTool)
+    ) {
       runtime.cursorWorldPos = null;
     }
   }
+  if (runtime.activeTool !== 'draw-ambient-zone') {
+    runtime.pendingAmbientZone = null;
+    runtime.draftAmbientZone = null;
+  }
+  if (!isAoeTool(runtime.activeTool)) {
+    runtime.pendingTemplateDraft = null;
+  }
   if (runtime.activeTool !== 'place-automation') {
     runtime.pendingAutomationDraft = null;
+  }
+  if (runtime.activeTool !== 'place-object') {
+    runtime.pendingMapObject = null;
   }
   if (runtime.activeTool !== 'los-wall') {
     runtime.wallChain = null;
@@ -464,6 +572,7 @@ function syncToolUI(): void {
   }
   lightingCtrl?.syncUI();
   automationsCtrl?.syncUI();
+  objectsCtrl?.syncUI();
   paintCtrl?.syncUI();
 }
 
@@ -613,6 +722,18 @@ const activeAutomationDrags = new Map<
   number,
   { id: number; lastX: number; lastY: number; moved: boolean }
 >();
+const activeMapObjectDrags = new Map<
+  number,
+  { id: number; lastX: number; lastY: number; moved: boolean }
+>();
+const activeAmbientZoneDrags = new Map<
+  number,
+  { id: number; lastX: number; lastY: number; moved: boolean }
+>();
+const activeTemplateDrags = new Map<
+  number,
+  { id: number; offsetX: number; offsetY: number; moved: boolean }
+>();
 let activeGizmoDrag: GizmoDragSession | null = null;
 let activeWallHandleDrag: WallHandleDragSession | null = null;
 let activeChainPress: { pointerId: number; startX: number; startY: number } | null =
@@ -665,15 +786,20 @@ canvas.addEventListener(
 );
 
 canvas.addEventListener('pointerdown', (e: PointerEvent) => {
-  try {
-    canvas.setPointerCapture(e.pointerId);
-  } catch {
-    // Some touch drivers/overlays reject pointer capture; continue without aborting
+  const isPaintText =
+    runtime.activeTool === 'paint' && paintState.tool === 'text';
+  if (!isPaintText) {
+    try {
+      canvas.setPointerCapture(e.pointerId);
+    } catch {
+      // Some touch drivers/overlays reject pointer capture; continue without aborting
+    }
   }
 
   const world = screenToWorld(e.clientX, e.clientY);
 
   if (runtime.activeTool === 'paint') {
+    runtime.cursorWorldPos = world;
     handlePaintPointerDown(e, world);
     return;
   }
@@ -766,6 +892,43 @@ canvas.addEventListener('pointerdown', (e: PointerEvent) => {
     return;
   }
 
+  if (runtime.activeTool === 'place-object' && runtime.pendingMapObject) {
+    if (e.button === 0) {
+      const spec = runtime.pendingMapObject;
+      placeMapObjectAt(spec, world.x, world.y);
+      runtime.pendingMapObject = null;
+      setActiveTool('select');
+      objectsCtrl?.syncUI();
+      objectBar?.sync(true);
+      draw();
+    } else {
+      runtime.pendingMapObject = null;
+      setActiveTool('select');
+    }
+    return;
+  }
+
+  if (
+    runtime.activeTool === 'draw-ambient-zone' &&
+    runtime.pendingAmbientZone
+  ) {
+    if (e.button === 0 && runtime.currentUser?.role === 'gm') {
+      runtime.draftAmbientZone = {
+        shape: runtime.pendingAmbientZone.shape,
+        ambient: runtime.pendingAmbientZone.ambient,
+        startX: world.x,
+        startY: world.y,
+        curX: world.x,
+        curY: world.y,
+      };
+      draw();
+    } else {
+      setActiveTool('select');
+      lightingCtrl?.syncUI();
+    }
+    return;
+  }
+
   if (runtime.activeTool === 'place-light' && runtime.pendingLight) {
     if (e.button === 0) {
       const preset = runtime.pendingLight;
@@ -798,6 +961,7 @@ canvas.addEventListener('pointerdown', (e: PointerEvent) => {
       runtime.selectedPaintObjectId = null;
       runtime.selectedWallId = null;
       runtime.selectedAutomationId = null;
+      runtime.selectedMapObjectId = null;
       setActiveTool('select');
       objectBar?.sync(true);
     } else {
@@ -937,6 +1101,32 @@ canvas.addEventListener('pointerdown', (e: PointerEvent) => {
     return;
   }
 
+  if (
+    runtime.activeTool === 'ping' ||
+    (e.altKey &&
+      (runtime.activeTool === 'select' ||
+        runtime.activeTool === 'pan' ||
+        runtime.activeTool === 'ruler'))
+  ) {
+    emitMapPing(world.x, world.y);
+    return;
+  }
+
+  const aoeKind = getAoeToolKind(runtime.activeTool);
+  if (aoeKind) {
+    const origin = snapTemplateOrigin(aoeKind, runtime.aoeSizeFt, world.x, world.y);
+    runtime.pendingTemplateDraft = {
+      kind: aoeKind,
+      x: origin.x,
+      y: origin.y,
+      angleRad: 0,
+      sizeFt: runtime.aoeSizeFt,
+      dragging: true,
+    };
+    draw();
+    return;
+  }
+
   if (runtime.activeTool === 'ruler') {
     const touchMinHitRadius =
     e.pointerType === 'touch' ? 28 / camera.zoom : 0;
@@ -1011,8 +1201,10 @@ canvas.addEventListener('pointerdown', (e: PointerEvent) => {
     runtime.selectedWallId = null;
     runtime.selectedLightId = null;
     runtime.selectedAutomationId = null;
+    runtime.selectedMapObjectId = null;
     lightingCtrl?.syncUI();
     automationsCtrl?.syncUI();
+    objectsCtrl?.syncUI();
 
     // Bring touched token to top
     const idx = tokens.indexOf(token);
@@ -1042,6 +1234,7 @@ canvas.addEventListener('pointerdown', (e: PointerEvent) => {
       runtime.selectedPaintObjectId = null;
       runtime.selectedWallId = null;
       runtime.selectedAutomationId = null;
+      runtime.selectedMapObjectId = null;
       activeLightDrags.set(e.pointerId, {
         id: light.id,
         offsetX: light.x - world.x,
@@ -1050,6 +1243,7 @@ canvas.addEventListener('pointerdown', (e: PointerEvent) => {
       });
       lightingCtrl?.syncUI();
       automationsCtrl?.syncUI();
+      objectsCtrl?.syncUI();
       objectBar?.sync(true);
       draw();
       return;
@@ -1062,6 +1256,7 @@ canvas.addEventListener('pointerdown', (e: PointerEvent) => {
       runtime.selectedWallId = null;
       runtime.selectedLightId = null;
       runtime.selectedAutomationId = null;
+      runtime.selectedMapObjectId = null;
       pushPaintHistory();
       activePaintDrags.set(e.pointerId, {
         id: paintObj.id,
@@ -1071,6 +1266,7 @@ canvas.addEventListener('pointerdown', (e: PointerEvent) => {
       });
       lightingCtrl?.syncUI();
       automationsCtrl?.syncUI();
+      objectsCtrl?.syncUI();
       objectBar?.sync(true);
       draw();
       return;
@@ -1089,6 +1285,7 @@ canvas.addEventListener('pointerdown', (e: PointerEvent) => {
       runtime.selectedPaintObjectId = null;
       runtime.selectedLightId = null;
       runtime.selectedAutomationId = null;
+      runtime.selectedMapObjectId = null;
       activeWallDrags.set(e.pointerId, {
         primaryId: door.id,
         isDoor: true,
@@ -1100,6 +1297,7 @@ canvas.addEventListener('pointerdown', (e: PointerEvent) => {
       });
       lightingCtrl?.syncUI();
       automationsCtrl?.syncUI();
+      objectsCtrl?.syncUI();
       objectBar?.sync(true);
       draw();
       return;
@@ -1112,6 +1310,7 @@ canvas.addEventListener('pointerdown', (e: PointerEvent) => {
       runtime.selectedPaintObjectId = null;
       runtime.selectedWallId = null;
       runtime.selectedLightId = null;
+      runtime.selectedMapObjectId = null;
       if (isGmView) {
         activeAutomationDrags.set(e.pointerId, {
           id: autoHit.id,
@@ -1122,6 +1321,7 @@ canvas.addEventListener('pointerdown', (e: PointerEvent) => {
       }
       lightingCtrl?.syncUI();
       automationsCtrl?.syncUI();
+      objectsCtrl?.syncUI();
       objectBar?.sync(true);
       draw();
       return;
@@ -1134,6 +1334,7 @@ canvas.addEventListener('pointerdown', (e: PointerEvent) => {
       runtime.selectedPaintObjectId = null;
       runtime.selectedLightId = null;
       runtime.selectedAutomationId = null;
+      runtime.selectedMapObjectId = null;
       if (isGmView) {
         const selectedGroup = getSelectedWalls();
         const priorGroupIds = isGroupedId(wall.groupId) ? [wall.groupId] : [];
@@ -1149,9 +1350,89 @@ canvas.addEventListener('pointerdown', (e: PointerEvent) => {
       }
       lightingCtrl?.syncUI();
       automationsCtrl?.syncUI();
+      objectsCtrl?.syncUI();
       objectBar?.sync(true);
       draw();
       return;
+    }
+
+    const mapObj = findMapObjectAt(world.x, world.y);
+    if (mapObj) {
+      runtime.selectedMapObjectId = mapObj.id;
+      runtime.selectedTokenId = null;
+      runtime.selectedPaintObjectId = null;
+      runtime.selectedWallId = null;
+      runtime.selectedLightId = null;
+      runtime.selectedAutomationId = null;
+      if (!mapObj.locked) {
+        activeMapObjectDrags.set(e.pointerId, {
+          id: mapObj.id,
+          lastX: world.x,
+          lastY: world.y,
+          moved: false,
+        });
+      }
+      lightingCtrl?.syncUI();
+      automationsCtrl?.syncUI();
+      objectsCtrl?.syncUI();
+      objectBar?.sync(true);
+      draw();
+      return;
+    }
+
+    const tpl = findSpellTemplateAt(world.x, world.y);
+    if (tpl) {
+      runtime.selectedTemplateId = tpl.id;
+      runtime.selectedTokenId = null;
+      runtime.selectedPaintObjectId = null;
+      runtime.selectedWallId = null;
+      runtime.selectedLightId = null;
+      runtime.selectedAutomationId = null;
+      runtime.selectedMapObjectId = null;
+      runtime.aoeSizeFt = tpl.sizeFt;
+      if (toolsAoeSizeSlider) toolsAoeSizeSlider.value = String(tpl.sizeFt);
+      if (toolsAoeSizeVal) toolsAoeSizeVal.textContent = `${tpl.sizeFt} ft`;
+      activeTemplateDrags.set(e.pointerId, {
+        id: tpl.id,
+        offsetX: tpl.x - world.x,
+        offsetY: tpl.y - world.y,
+        moved: false,
+      });
+      lightingCtrl?.syncUI();
+      automationsCtrl?.syncUI();
+      objectsCtrl?.syncUI();
+      objectBar?.sync(true);
+      draw();
+      return;
+    }
+
+    if (
+      isGmView &&
+      (lighting.enabled || runtime.selectedAmbientZoneId !== null)
+    ) {
+      const zoneHit = findAmbientZoneAt(world.x, world.y);
+      if (zoneHit) {
+        runtime.selectedAmbientZoneId = zoneHit.id;
+        runtime.selectedTokenId = null;
+        runtime.selectedPaintObjectId = null;
+        runtime.selectedWallId = null;
+        runtime.selectedLightId = null;
+        runtime.selectedAutomationId = null;
+        runtime.selectedMapObjectId = null;
+        runtime.selectedTemplateId = null;
+        activeAmbientZoneDrags.set(e.pointerId, {
+          id: zoneHit.id,
+          lastX: world.x,
+          lastY: world.y,
+          moved: false,
+        });
+        lightingCtrl?.syncUI();
+        automationsCtrl?.syncUI();
+        objectsCtrl?.syncUI();
+        objectBar?.sync(false);
+        draw();
+        return;
+      }
     }
 
     if (
@@ -1159,15 +1440,22 @@ canvas.addEventListener('pointerdown', (e: PointerEvent) => {
       runtime.selectedPaintObjectId !== null ||
       runtime.selectedWallId !== null ||
       runtime.selectedLightId !== null ||
-      runtime.selectedAutomationId !== null
+      runtime.selectedAmbientZoneId !== null ||
+      runtime.selectedAutomationId !== null ||
+      runtime.selectedMapObjectId !== null ||
+      runtime.selectedTemplateId !== null
     ) {
       runtime.selectedTokenId = null;
       runtime.selectedPaintObjectId = null;
       runtime.selectedWallId = null;
       runtime.selectedLightId = null;
+      runtime.selectedAmbientZoneId = null;
       runtime.selectedAutomationId = null;
+      runtime.selectedMapObjectId = null;
+      runtime.selectedTemplateId = null;
       lightingCtrl?.syncUI();
       automationsCtrl?.syncUI();
+      objectsCtrl?.syncUI();
       objectBar?.sync(true);
       draw();
     }
@@ -1188,7 +1476,10 @@ canvas.addEventListener('pointermove', (e: PointerEvent) => {
   if (activeGizmoDrag && activeGizmoDrag.pointerId === e.pointerId) {
     const world = screenToWorld(e.clientX, e.clientY);
     updateGizmoDrag(activeGizmoDrag, world.x, world.y);
-    if (activeGizmoDrag.targetKind === 'automation') {
+    if (
+      activeGizmoDrag.targetKind === 'automation' ||
+      activeGizmoDrag.targetKind === 'map-object'
+    ) {
       objectBar?.sync(false);
     }
     draw();
@@ -1196,7 +1487,51 @@ canvas.addEventListener('pointermove', (e: PointerEvent) => {
   }
 
   if (runtime.activeTool === 'paint') {
-    handlePaintPointerMove(e, screenToWorld(e.clientX, e.clientY));
+    const world = screenToWorld(e.clientX, e.clientY);
+    runtime.cursorWorldPos = world;
+    handlePaintPointerMove(e, world);
+    if (paintState.tool === 'erase') {
+      draw();
+    }
+    return;
+  }
+
+  if (runtime.pendingTemplateDraft?.dragging) {
+    const world = screenToWorld(e.clientX, e.clientY);
+    runtime.cursorWorldPos = world;
+    const d = runtime.pendingTemplateDraft;
+    if (d.kind === 'radius' || d.kind === 'cube') {
+      const origin = snapTemplateOrigin(d.kind, d.sizeFt, world.x, world.y);
+      d.x = origin.x;
+      d.y = origin.y;
+    } else {
+      const dx = world.x - d.x;
+      const dy = world.y - d.y;
+      if (Math.hypot(dx, dy) > 4) {
+        let ang = Math.atan2(dy, dx);
+        if (d.kind === 'cone' && !e.shiftKey) {
+          ang = Math.round(ang / (Math.PI / 4)) * (Math.PI / 4);
+        } else if (d.kind === 'line' && e.shiftKey) {
+          ang = Math.round(ang / (Math.PI / 4)) * (Math.PI / 4);
+        }
+        d.angleRad = ang;
+      }
+    }
+    draw();
+    return;
+  }
+
+  if (isAoeTool(runtime.activeTool)) {
+    runtime.cursorWorldPos = screenToWorld(e.clientX, e.clientY);
+    draw();
+    return;
+  }
+
+  if (runtime.draftAmbientZone) {
+    const world = screenToWorld(e.clientX, e.clientY);
+    runtime.draftAmbientZone.curX = world.x;
+    runtime.draftAmbientZone.curY = world.y;
+    draw();
     return;
   }
 
@@ -1409,6 +1744,61 @@ canvas.addEventListener('pointermove', (e: PointerEvent) => {
     return;
   }
 
+  const tDrag = activeTemplateDrags.get(e.pointerId);
+  if (tDrag) {
+    const world = screenToWorld(e.clientX, e.clientY);
+    const tpl = spellTemplates.find((t) => t.id === tDrag.id);
+    if (tpl) {
+      const rawX = world.x + tDrag.offsetX;
+      const rawY = world.y + tDrag.offsetY;
+      const snapped = snapTemplateOrigin(tpl.kind, tpl.sizeFt, rawX, rawY);
+      if (snapped.x !== tpl.x || snapped.y !== tpl.y) {
+        tpl.attachedTokenId = null;
+        tpl.x = snapped.x;
+        tpl.y = snapped.y;
+        tDrag.moved = true;
+        draw();
+      }
+    }
+    return;
+  }
+
+  const azDrag = activeAmbientZoneDrags.get(e.pointerId);
+  if (azDrag) {
+    const world = screenToWorld(e.clientX, e.clientY);
+    const dx = world.x - azDrag.lastX;
+    const dy = world.y - azDrag.lastY;
+    const zone = lighting.zones.find((z) => z.id === azDrag.id);
+    if (zone && (dx !== 0 || dy !== 0)) {
+      zone.x += dx;
+      zone.y += dy;
+      azDrag.moved = true;
+      azDrag.lastX = world.x;
+      azDrag.lastY = world.y;
+      invalidateLosCache();
+      draw();
+    }
+    return;
+  }
+
+  const mDrag = activeMapObjectDrags.get(e.pointerId);
+  if (mDrag) {
+    const world = screenToWorld(e.clientX, e.clientY);
+    const dx = world.x - mDrag.lastX;
+    const dy = world.y - mDrag.lastY;
+    const obj = mapObjects.find((o) => o.id === mDrag.id);
+    if (obj && !obj.locked && (dx !== 0 || dy !== 0)) {
+      obj.x += dx;
+      obj.y += dy;
+      mDrag.moved = true;
+      mDrag.lastX = world.x;
+      mDrag.lastY = world.y;
+      objectBar?.sync(false);
+      draw();
+    }
+    return;
+  }
+
   const pDrag = activePaintDrags.get(e.pointerId);
   if (pDrag) {
     const world = screenToWorld(e.clientX, e.clientY);
@@ -1558,6 +1948,9 @@ function endDrag(e: PointerEvent): void {
           ...(typeof tok.size === 'number'
             ? { size: Math.round(tok.size * 10) / 10 }
             : {}),
+          ...(typeof tok.rotation === 'number'
+            ? { rotation: Math.round(tok.rotation * 1000) / 1000 }
+            : {}),
           dragging: false,
         });
       }
@@ -1566,6 +1959,10 @@ function endDrag(e: PointerEvent): void {
     } else if (finished.targetKind === 'automation') {
       syncAutomationsToServer();
       automationsCtrl?.syncUI();
+      objectBar?.sync(false);
+    } else if (finished.targetKind === 'map-object') {
+      syncMapObjectsToServer();
+      objectsCtrl?.syncUI();
       objectBar?.sync(false);
     }
     draw();
@@ -1823,6 +2220,129 @@ function endDrag(e: PointerEvent): void {
     return;
   }
 
+  if (runtime.pendingTemplateDraft?.dragging) {
+    const d = runtime.pendingTemplateDraft;
+    runtime.pendingTemplateDraft = null;
+    const color =
+      d.kind === 'cone'
+        ? '#f97316'
+        : d.kind === 'radius'
+          ? '#ef4444'
+          : d.kind === 'cube'
+            ? '#22c55e'
+            : '#38bdf8';
+    const created: SpellTemplate = {
+      id: Date.now() + Math.floor(Math.random() * 1000),
+      kind: d.kind,
+      x: d.x,
+      y: d.y,
+      sizeFt: d.sizeFt,
+      angleRad: d.angleRad,
+      color,
+      opacity: 1,
+      clipWalls: true,
+      attachedTokenId: null,
+      roundsRemaining: null,
+      ownerId: runtime.currentUser?.id ?? null,
+    };
+    spellTemplates.push(created);
+    runtime.selectedTemplateId = created.id;
+    runtime.selectedTokenId = null;
+    runtime.selectedPaintObjectId = null;
+    runtime.selectedWallId = null;
+    runtime.selectedLightId = null;
+    runtime.selectedAutomationId = null;
+    runtime.selectedMapObjectId = null;
+    syncTemplatesToServer();
+    setActiveTool('select');
+    objectBar?.sync(true);
+    draw();
+    return;
+  }
+
+  const tDrag = activeTemplateDrags.get(e.pointerId);
+  if (tDrag) {
+    activeTemplateDrags.delete(e.pointerId);
+    if (tDrag.moved) {
+      syncTemplatesToServer();
+      objectBar?.sync(true);
+    }
+    return;
+  }
+
+  if (runtime.draftAmbientZone) {
+    const d = runtime.draftAmbientZone;
+    runtime.draftAmbientZone = null;
+    const b = resolveDraftAmbientZoneBounds(d);
+    if (b.w >= 12 && b.h >= 12) {
+      const newZone = {
+        id: Date.now() + Math.floor(Math.random() * 1000),
+        name: `Zone ${lighting.zones.length + 1}`,
+        shape: d.shape,
+        ambient: d.ambient,
+        enabled: true,
+        x: Math.round(b.x * 10) / 10,
+        y: Math.round(b.y * 10) / 10,
+        w: Math.round(b.w * 10) / 10,
+        h: Math.round(b.h * 10) / 10,
+      };
+      lighting.zones.push(newZone);
+      if (!lighting.enabled && runtime.currentUser?.role === 'gm') {
+        lighting.enabled = true;
+      }
+      runtime.selectedAmbientZoneId = newZone.id;
+      runtime.selectedTokenId = null;
+      runtime.selectedPaintObjectId = null;
+      runtime.selectedWallId = null;
+      runtime.selectedLightId = null;
+      runtime.selectedAutomationId = null;
+      runtime.selectedMapObjectId = null;
+      runtime.selectedTemplateId = null;
+      invalidateLosCache();
+      sendSyncAction({
+        action: 'lighting:update',
+        lighting: {
+          enabled: lighting.enabled,
+          ambient: lighting.ambient,
+          zones: lighting.zones,
+        },
+      });
+      setActiveTool('select');
+      lightingCtrl?.syncUI();
+      draw();
+    } else {
+      draw();
+    }
+    return;
+  }
+
+  const azDrag = activeAmbientZoneDrags.get(e.pointerId);
+  if (azDrag) {
+    activeAmbientZoneDrags.delete(e.pointerId);
+    if (azDrag.moved) {
+      invalidateLosCache();
+      sendSyncAction({
+        action: 'lighting:update',
+        lighting: {
+          enabled: lighting.enabled,
+          ambient: lighting.ambient,
+          zones: lighting.zones,
+        },
+      });
+    }
+    return;
+  }
+
+  const mDrag = activeMapObjectDrags.get(e.pointerId);
+  if (mDrag) {
+    activeMapObjectDrags.delete(e.pointerId);
+    if (mDrag.moved) {
+      syncMapObjectsToServer();
+      objectBar?.sync(true);
+    }
+    return;
+  }
+
   const pDrag = activePaintDrags.get(e.pointerId);
   if (pDrag) {
     activePaintDrags.delete(e.pointerId);
@@ -1886,7 +2406,10 @@ canvas.addEventListener('pointerup', endDrag);
 canvas.addEventListener('pointercancel', endDrag);
 canvas.addEventListener('lostpointercapture', endDrag);
 canvas.addEventListener('pointerleave', () => {
-  if (runtime.activeTool === 'place-light' && runtime.cursorWorldPos) {
+  if (
+    (runtime.activeTool === 'place-light' || runtime.activeTool === 'paint') &&
+    runtime.cursorWorldPos
+  ) {
     runtime.cursorWorldPos = null;
     draw();
   }
@@ -2018,6 +2541,28 @@ function deleteSelectedItem(): boolean {
     draw();
     return true;
   }
+  if (runtime.selectedAmbientZoneId !== null) {
+    if (runtime.currentUser?.role !== 'gm') return false;
+    const idx = lighting.zones.findIndex(
+      (z) => z.id === runtime.selectedAmbientZoneId
+    );
+    if (idx !== -1) {
+      lighting.zones.splice(idx, 1);
+      invalidateLosCache();
+      sendSyncAction({
+        action: 'lighting:update',
+        lighting: {
+          enabled: lighting.enabled,
+          ambient: lighting.ambient,
+          zones: lighting.zones,
+        },
+      });
+    }
+    runtime.selectedAmbientZoneId = null;
+    lightingCtrl?.syncUI();
+    draw();
+    return true;
+  }
   if (runtime.selectedLightId !== null) {
     const idx = lights.findIndex((l) => l.id === runtime.selectedLightId);
     if (idx !== -1) {
@@ -2049,6 +2594,37 @@ function deleteSelectedItem(): boolean {
     draw();
     return true;
   }
+  if (runtime.selectedTemplateId !== null) {
+    const idx = spellTemplates.findIndex(
+      (t) => t.id === runtime.selectedTemplateId
+    );
+    if (idx !== -1) {
+      const tpl = spellTemplates[idx];
+      const isGm = runtime.currentUser?.role === 'gm';
+      const isOwner =
+        tpl.ownerId === null || tpl.ownerId === runtime.currentUser?.id;
+      if (!isGm && !isOwner) return false;
+      spellTemplates.splice(idx, 1);
+      syncTemplatesToServer();
+    }
+    runtime.selectedTemplateId = null;
+    objectBar?.sync(false);
+    draw();
+    return true;
+  }
+  if (runtime.selectedMapObjectId !== null) {
+    if (!isEffectiveGmMapView()) return false;
+    const idx = mapObjects.findIndex((o) => o.id === runtime.selectedMapObjectId);
+    if (idx !== -1) {
+      mapObjects.splice(idx, 1);
+      syncMapObjectsToServer();
+    }
+    runtime.selectedMapObjectId = null;
+    objectsCtrl?.syncUI();
+    objectBar?.sync(false);
+    draw();
+    return true;
+  }
   return false;
 }
 
@@ -2072,11 +2648,36 @@ window.addEventListener('keydown', (e: KeyboardEvent) => {
       e.preventDefault();
       return;
     }
+    if (e.key === 'Escape' && runtime.activeTool === 'place-object') {
+      runtime.pendingMapObject = null;
+      setActiveTool('select');
+      draw();
+      e.preventDefault();
+      return;
+    }
   }
 
   if (e.key === 'Delete' || e.key === 'Backspace') {
     if (deleteSelectedItem()) {
       e.preventDefault();
+      return;
+    }
+  }
+
+  if (runtime.activeTool === 'select' && (e.ctrlKey || e.metaKey)) {
+    const key = e.key.toLowerCase();
+    const hasTextSelection = Boolean(window.getSelection()?.toString());
+    if (key === 'c' && !hasTextSelection && copySelectedMapObject()) {
+      e.preventDefault();
+      return;
+    }
+    if (key === 'v' && pasteMapObject()) {
+      e.preventDefault();
+      lightingCtrl?.syncUI();
+      automationsCtrl?.syncUI();
+      objectsCtrl?.syncUI();
+      objectBar?.sync(true);
+      draw();
       return;
     }
   }
@@ -2161,7 +2762,36 @@ window.addEventListener('drop', (e: DragEvent) => {
   if (file) loadMapFile(file);
 });
 
-window.addEventListener('resize', resizeCanvas);
+let lastViewportW = window.innerWidth;
+let lastViewportH = window.innerHeight;
+
+function handleViewportResize(): void {
+  const nextW = window.innerWidth;
+  const nextH = window.innerHeight;
+  if (
+    lastViewportW > 0 &&
+    lastViewportH > 0 &&
+    (nextW !== lastViewportW || nextH !== lastViewportH) &&
+    camera.zoom > 0
+  ) {
+    // Keep the same world point centered as the viewport resizes / rotates / enters fullscreen
+    const worldCx = (lastViewportW / 2 - camera.x) / camera.zoom;
+    const worldCy = (lastViewportH / 2 - camera.y) / camera.zoom;
+    camera.x = nextW / 2 - worldCx * camera.zoom;
+    camera.y = nextH / 2 - worldCy * camera.zoom;
+  }
+  lastViewportW = nextW;
+  lastViewportH = nextH;
+
+  const dims = getActiveMapDimensions();
+  if (dims && dims.width > 0 && dims.height > 0 && !isMapVisibleInViewport(dims)) {
+    fitMapToViewport();
+  }
+  resizeCanvas();
+}
+
+window.addEventListener('resize', handleViewportResize);
+window.addEventListener('beforeunload', () => saveActiveSceneCamera());
 resizeCanvas();
 
 // --- Floating Windows & Accordions ---
@@ -2237,7 +2867,10 @@ vttFullscreenBtn.addEventListener('click', () => {
     void document.documentElement.requestFullscreen?.().catch(() => {});
   }
 });
-document.addEventListener('fullscreenchange', syncFullscreenBtn);
+document.addEventListener('fullscreenchange', () => {
+  syncFullscreenBtn();
+  requestAnimationFrame(() => handleViewportResize());
+});
 syncFullscreenBtn();
 
 const restoreUiBtn = document.createElement('button');
@@ -2287,6 +2920,9 @@ function syncVttHeader(): void {
 }
 
 function applyViewModeAfterRestore(_sceneChanged = true): void {
+  if (_sceneChanged) {
+    void refreshActorsCharacters?.();
+  }
   if (runtime.currentUser?.role !== 'gm') return;
   if (runtime.simulatePlayerView) {
     if (
@@ -2393,6 +3029,7 @@ function syncAllUI(): void {
   combatCtrl?.syncUI();
   lightingCtrl?.syncUI();
   automationsCtrl?.syncUI();
+  objectsCtrl?.syncUI();
   objectBar?.sync(false);
   refreshAllOpenCharacterSheets();
   renderActorsList();
@@ -2507,9 +3144,21 @@ refreshActorsCharacters = async () => {
 
 let refreshConfig = async () => { };
 
+function cleanupTransientCampaignUi(): void {
+  document.body.classList.remove('vtt-no-ui');
+  closeAllCharacterSheets();
+  handoutsCtrl.closeAllLaunchedHandouts();
+  pruneUnusedMapObjectMedia([]);
+  // Remove any remaining transient wizards/popovers
+  document
+    .querySelectorAll<HTMLElement>('.char-wizard-win, .token-control-popover')
+    .forEach((el) => el.remove());
+}
+
 async function returnToLobby(): Promise<void> {
   saveActiveSceneCamera();
   await flushDirtyBlobsNow();
+  cleanupTransientCampaignUi();
   disconnectRealtimeSync();
   clearMapMedia();
   clearMapCache();
@@ -2527,6 +3176,7 @@ async function returnToLobby(): Promise<void> {
 async function signOutToLogin(): Promise<void> {
   saveActiveSceneCamera();
   await flushDirtyBlobsNow();
+  cleanupTransientCampaignUi();
   runtime.currentUser = null;
   disconnectRealtimeSync();
   clearMapMedia();
@@ -2706,7 +3356,7 @@ refreshSavedMaps = async () => {
       const delBtn = document.createElement('button');
       delBtn.type = 'button';
       delBtn.className = 'btn-danger-x';
-      delBtn.textContent = 'X';
+      delBtn.textContent = '✕';
       delBtn.addEventListener('click', async () => {
         await api.deleteSavedMap(m.id).catch(() => {});
         await refreshSavedMaps?.();
@@ -2904,18 +3554,41 @@ const interactAccordion = createAccordionSection(
   { enabled: true, w: 300, h: 'auto' }
 );
 interactAccordion.body.innerHTML = `
-  <div class="panel-row">
+  <div class="panel-row" style="margin-bottom:4px;">
     <button id="tools-select-btn" class="mini-btn" type="button" style="flex:1">Select</button>
     <button id="tools-delete-btn" class="mini-btn" type="button" style="flex:1">Delete</button>
     <button id="tools-pan-btn" class="mini-btn" type="button" style="flex:1">Pan</button>
     <button id="tools-ruler-btn" class="mini-btn" type="button" style="flex:1">Ruler</button>
   </div>
+  <div class="panel-row" style="margin-bottom:4px;">
+    <button id="tools-cone-btn" class="mini-btn" type="button" style="flex:1" title="PF1e 90° Cone template (click & drag to aim; Shift for free angle)">Cone</button>
+    <button id="tools-radius-btn" class="mini-btn" type="button" style="flex:1" title="PF1e Radius template (click grid intersection to place)">Radius</button>
+    <button id="tools-line-btn" class="mini-btn" type="button" style="flex:1" title="PF1e 5-ft Line template (click & drag to aim; Shift to snap 45°)">Line</button>
+    <button id="tools-cube-btn" class="mini-btn" type="button" style="flex:1" title="PF1e Square / Cube template (e.g. Grease 10 ft)">Cube</button>
+  </div>
+  <div class="panel-row" style="margin-bottom:4px;">
+    <button id="tools-ping-btn" class="mini-btn" type="button" style="flex:1" title="Ping a spot on the map for all players (or Alt+Click anytime)">Ping</button>
+    <button id="tools-clear-aoe-btn" class="mini-btn" type="button" style="flex:1" title="Clear all spell templates (GM clears all; players clear their own)">Clear AoE</button>
+  </div>
+  <div class="panel-row" style="margin-bottom:2px;">
+    <span class="panel-label">Size</span>
+    <span id="tools-aoe-size-val" style="font-size:11px;color:var(--text-muted);">${runtime.aoeSizeFt} ft</span>
+  </div>
+  <input id="tools-aoe-size-slider" class="paint-slider" type="range" min="5" max="120" step="5" value="${runtime.aoeSizeFt}" />
 `;
 
 toolsSelectBtn = requireEl<HTMLButtonElement>('tools-select-btn');
 const toolsDeleteBtn = requireEl<HTMLButtonElement>('tools-delete-btn');
 toolsPanBtn = requireEl<HTMLButtonElement>('tools-pan-btn');
 toolsRulerBtn = requireEl<HTMLButtonElement>('tools-ruler-btn');
+toolsConeBtn = requireEl<HTMLButtonElement>('tools-cone-btn');
+toolsRadiusBtn = requireEl<HTMLButtonElement>('tools-radius-btn');
+toolsLineBtn = requireEl<HTMLButtonElement>('tools-line-btn');
+toolsCubeBtn = requireEl<HTMLButtonElement>('tools-cube-btn');
+toolsPingBtn = requireEl<HTMLButtonElement>('tools-ping-btn');
+const toolsClearAoeBtn = requireEl<HTMLButtonElement>('tools-clear-aoe-btn');
+toolsAoeSizeSlider = requireEl<HTMLInputElement>('tools-aoe-size-slider');
+toolsAoeSizeVal = requireEl<HTMLSpanElement>('tools-aoe-size-val');
 
 toolsSelectBtn.addEventListener('click', () => setActiveTool('select'));
 toolsDeleteBtn.addEventListener('click', () => {
@@ -2923,18 +3596,46 @@ toolsDeleteBtn.addEventListener('click', () => {
 });
 toolsPanBtn.addEventListener('click', () => setActiveTool('pan'));
 toolsRulerBtn.addEventListener('click', () => setActiveTool('ruler'));
+toolsConeBtn.addEventListener('click', () => setActiveTool('aoe-cone'));
+toolsRadiusBtn.addEventListener('click', () => setActiveTool('aoe-radius'));
+toolsLineBtn.addEventListener('click', () => setActiveTool('aoe-line'));
+toolsCubeBtn.addEventListener('click', () => setActiveTool('aoe-cube'));
+toolsPingBtn.addEventListener('click', () => setActiveTool('ping'));
+toolsClearAoeBtn.addEventListener('click', () => {
+  const isGm = runtime.currentUser?.role === 'gm';
+  const myId = runtime.currentUser?.id ?? null;
+  let removed = false;
+  for (let i = spellTemplates.length - 1; i >= 0; i--) {
+    const t = spellTemplates[i];
+    if (isGm || t.ownerId === null || t.ownerId === myId) {
+      if (runtime.selectedTemplateId === t.id) runtime.selectedTemplateId = null;
+      spellTemplates.splice(i, 1);
+      removed = true;
+    }
+  }
+  if (removed) {
+    syncTemplatesToServer();
+    objectBar?.sync(false);
+    draw();
+  }
+});
+toolsAoeSizeSlider.addEventListener('input', () => {
+  const nextFt = Math.max(5, Math.min(120, Number(toolsAoeSizeSlider?.value) || 20));
+  runtime.aoeSizeFt = nextFt;
+  if (toolsAoeSizeVal) toolsAoeSizeVal.textContent = `${nextFt} ft`;
+  if (runtime.pendingTemplateDraft) {
+    runtime.pendingTemplateDraft.sizeFt = nextFt;
+  }
+  if (runtime.selectedTemplateId !== null) {
+    const sel = spellTemplates.find((t) => t.id === runtime.selectedTemplateId);
+    if (sel) {
+      sel.sizeFt = nextFt;
+      syncTemplatesToServer();
+    }
+  }
+  draw();
+});
 syncToolUI();
-
-const paintAccordion = createAccordionSection(
-  toolsWin.body,
-  'Paint',
-  false,
-  'tools-paint',
-  { enabled: true, w: 320, h: 'auto' }
-);
-paintCtrl = populatePaintPanel(paintAccordion.body, () =>
-  setActiveTool('paint')
-);
 
 const diceAccordion = createAccordionSection(
   toolsWin.body,
@@ -3015,6 +3716,17 @@ diceAccordion.body
     });
   });
 
+const paintAccordion = createAccordionSection(
+  toolsWin.body,
+  'Paint',
+  false,
+  'tools-paint',
+  { enabled: true, w: 320, h: 'auto' }
+);
+paintCtrl = populatePaintPanel(paintAccordion.body, () =>
+  setActiveTool('paint')
+);
+
 const combatAccordion = createAccordionSection(
   toolsWin.body,
   'Combat',
@@ -3040,114 +3752,11 @@ const lightingAccordion = createAccordionSection(
   'tools-lighting',
   { enabled: true, w: 300, h: 'auto' }
 );
-lightingCtrl = populateLightingPanel(lightingAccordion.body, () =>
-  setActiveTool('place-light')
+lightingCtrl = populateLightingPanel(
+  lightingAccordion.body,
+  () => setActiveTool('place-light'),
+  () => setActiveTool('draw-ambient-zone')
 );
-
-const automationsAccordion = createAccordionSection(
-  toolsWin.body,
-  'Automations',
-  false,
-  'tools-automations',
-  { enabled: true, w: 320, h: 'auto' }
-);
-automationsCtrl = populateAutomationsPanel(automationsAccordion.body, {
-  onStartPlaceAutomation: () => setActiveTool('place-automation'),
-  onSelectionChanged: () => objectBar?.sync(true),
-});
-
-const fogAccordion = createAccordionSection(
-  toolsWin.body,
-  'Fog of War',
-  true,
-  'tools-fog',
-  { enabled: true, w: 280, h: 'auto' }
-);
-fogAccordion.body.innerHTML = `
-  <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px 6px;align-items:center;">
-    <span class="panel-label" style="text-align:center;">Fog</span>
-    <span class="panel-label" style="text-align:center;">GM Peek</span>
-    <button id="fog-enable-btn" class="mini-btn" style="width:100%;" type="button">Off</button>
-    <button id="fog-peek-btn" class="mini-btn" style="width:100%;" type="button">Off</button>
-  </div>
-  <hr class="paint-divider" style="margin:6px 0;" />
-  <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px;">
-    <button id="fog-tool-reveal" class="mini-btn" type="button">Reveal</button>
-    <button id="fog-tool-hide" class="mini-btn" type="button">Hide</button>
-    <button id="fog-cover-all" class="mini-btn" type="button">Cover All</button>
-    <button id="fog-reveal-all" class="mini-btn" type="button">Reveal All</button>
-  </div>
-  <div class="paint-slider-col" style="margin-top:6px;">
-    <div class="panel-row">
-      <span class="panel-label">Brush</span>
-      <span id="fog-brush-val">100 px</span>
-    </div>
-    <input id="fog-brush-slider" class="paint-slider" type="range" min="24" max="300" value="100" />
-  </div>
-`;
-
-fogEnableBtn = requireEl<HTMLButtonElement>('fog-enable-btn');
-fogPeekBtn = requireEl<HTMLButtonElement>('fog-peek-btn');
-fogToolReveal = requireEl<HTMLButtonElement>('fog-tool-reveal');
-fogToolHide = requireEl<HTMLButtonElement>('fog-tool-hide');
-fogBrushSlider = requireEl<HTMLInputElement>('fog-brush-slider');
-fogBrushVal = requireEl<HTMLElement>('fog-brush-val');
-
-fogEnableBtn.addEventListener('click', () => {
-  fog.enabled = !fog.enabled;
-  if (!fog.enabled && runtime.activeTool === 'fog') {
-    runtime.activeTool = 'select';
-  }
-  syncFogUI();
-  draw();
-  sendSyncAction({
-    action: 'fog:update',
-    fog: { enabled: fog.enabled, peek: fog.peek, brushSize: fog.brushSize },
-  });
-});
-
-fogPeekBtn.addEventListener('click', () => {
-  if (runtime.currentUser?.role !== 'gm') return;
-  fog.peek = !fog.peek;
-  syncFogUI();
-  draw();
-  sendSyncAction({
-    action: 'fog:update',
-    fog: { enabled: fog.enabled, peek: fog.peek, brushSize: fog.brushSize },
-  });
-});
-
-fogToolReveal.addEventListener('click', () => setFogBrush('reveal'));
-fogToolHide.addEventListener('click', () => setFogBrush('hide'));
-
-fogBrushSlider.addEventListener('input', (e: Event) => {
-  fog.brushSize = Number((e.target as HTMLInputElement).value);
-  syncFogUI();
-  sendSyncAction({
-    action: 'fog:update',
-    fog: { enabled: fog.enabled, peek: fog.peek, brushSize: fog.brushSize },
-  });
-});
-
-requireEl<HTMLButtonElement>('fog-cover-all').addEventListener('click', () => {
-  fogCtx.globalCompositeOperation = 'source-over';
-  fogCtx.fillStyle = '#030407';
-  fogCtx.fillRect(0, 0, fogCanvas.width, fogCanvas.height);
-  forceFogRevealResync();
-  runtime.fogDirty = true;
-  draw();
-  scheduleSave();
-});
-
-requireEl<HTMLButtonElement>('fog-reveal-all').addEventListener('click', () => {
-  fogCtx.clearRect(0, 0, fogCanvas.width, fogCanvas.height);
-  forceFogRevealResync();
-  runtime.fogDirty = true;
-  draw();
-  scheduleSave();
-});
-
-syncFogUI();
 
 const losAccordion = createAccordionSection(
   toolsWin.body,
@@ -3156,7 +3765,6 @@ const losAccordion = createAccordionSection(
   'tools-los',
   { enabled: true, w: 280, h: 'auto' }
 );
-toolsWin.body.insertBefore(losAccordion.section, fogAccordion.section);
 losAccordion.body.innerHTML = `
   <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px 6px;align-items:center;">
     <span class="panel-label" style="text-align:center;">LoS</span>
@@ -3254,6 +3862,123 @@ requireEl<HTMLButtonElement>('los-clear-all').addEventListener('click', () => {
 
 syncLosUI();
 
+const fogAccordion = createAccordionSection(
+  toolsWin.body,
+  'Fog of War',
+  true,
+  'tools-fog',
+  { enabled: true, w: 280, h: 'auto' }
+);
+fogAccordion.body.innerHTML = `
+  <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px 6px;align-items:center;">
+    <span class="panel-label" style="text-align:center;">Fog</span>
+    <span class="panel-label" style="text-align:center;">GM Peek</span>
+    <button id="fog-enable-btn" class="mini-btn" style="width:100%;" type="button">Off</button>
+    <button id="fog-peek-btn" class="mini-btn" style="width:100%;" type="button">Off</button>
+  </div>
+  <hr class="paint-divider" style="margin:6px 0;" />
+  <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px;">
+    <button id="fog-tool-reveal" class="mini-btn" type="button">Reveal</button>
+    <button id="fog-tool-hide" class="mini-btn" type="button">Hide</button>
+    <button id="fog-cover-all" class="mini-btn" type="button">Cover All</button>
+    <button id="fog-reveal-all" class="mini-btn" type="button">Reveal All</button>
+  </div>
+  <div class="paint-slider-col" style="margin-top:6px;">
+    <div class="panel-row">
+      <span class="panel-label">Brush</span>
+      <span id="fog-brush-val">100 px</span>
+    </div>
+    <input id="fog-brush-slider" class="paint-slider" type="range" min="24" max="300" value="100" />
+  </div>
+`;
+
+fogEnableBtn = requireEl<HTMLButtonElement>('fog-enable-btn');
+fogPeekBtn = requireEl<HTMLButtonElement>('fog-peek-btn');
+fogToolReveal = requireEl<HTMLButtonElement>('fog-tool-reveal');
+fogToolHide = requireEl<HTMLButtonElement>('fog-tool-hide');
+fogBrushSlider = requireEl<HTMLInputElement>('fog-brush-slider');
+fogBrushVal = requireEl<HTMLElement>('fog-brush-val');
+
+fogEnableBtn.addEventListener('click', () => {
+  fog.enabled = !fog.enabled;
+  if (!fog.enabled && runtime.activeTool === 'fog') {
+    runtime.activeTool = 'select';
+  }
+  syncFogUI();
+  draw();
+  sendSyncAction({
+    action: 'fog:update',
+    fog: { enabled: fog.enabled, peek: fog.peek, brushSize: fog.brushSize },
+  });
+});
+
+fogPeekBtn.addEventListener('click', () => {
+  if (runtime.currentUser?.role !== 'gm') return;
+  fog.peek = !fog.peek;
+  syncFogUI();
+  draw();
+  sendSyncAction({
+    action: 'fog:update',
+    fog: { enabled: fog.enabled, peek: fog.peek, brushSize: fog.brushSize },
+  });
+});
+
+fogToolReveal.addEventListener('click', () => setFogBrush('reveal'));
+fogToolHide.addEventListener('click', () => setFogBrush('hide'));
+
+fogBrushSlider.addEventListener('input', (e: Event) => {
+  fog.brushSize = Number((e.target as HTMLInputElement).value);
+  syncFogUI();
+  sendSyncAction({
+    action: 'fog:update',
+    fog: { enabled: fog.enabled, peek: fog.peek, brushSize: fog.brushSize },
+  });
+});
+
+requireEl<HTMLButtonElement>('fog-cover-all').addEventListener('click', () => {
+  fogCtx.globalCompositeOperation = 'source-over';
+  fogCtx.fillStyle = '#030407';
+  fogCtx.fillRect(0, 0, fogCanvas.width, fogCanvas.height);
+  forceFogRevealResync();
+  runtime.fogDirty = true;
+  draw();
+  scheduleSave();
+});
+
+requireEl<HTMLButtonElement>('fog-reveal-all').addEventListener('click', () => {
+  fogCtx.clearRect(0, 0, fogCanvas.width, fogCanvas.height);
+  forceFogRevealResync();
+  runtime.fogDirty = true;
+  draw();
+  scheduleSave();
+});
+
+syncFogUI();
+
+const objectsAccordion = createAccordionSection(
+  toolsWin.body,
+  'Objects',
+  false,
+  'tools-objects',
+  { enabled: true, w: 320, h: 'auto' }
+);
+objectsCtrl = populateObjectsPanel(objectsAccordion.body, {
+  onStartPlaceObject: () => setActiveTool('place-object'),
+  onSelectionChanged: () => objectBar?.sync(true),
+});
+
+const automationsAccordion = createAccordionSection(
+  toolsWin.body,
+  'Automations',
+  false,
+  'tools-automations',
+  { enabled: true, w: 320, h: 'auto' }
+);
+automationsCtrl = populateAutomationsPanel(automationsAccordion.body, {
+  onStartPlaceAutomation: () => setActiveTool('place-automation'),
+  onSelectionChanged: () => objectBar?.sync(true),
+});
+
 syncMenuToggle = bindWindowToggle(vttMenuBtn, menuWin);
 syncToolsToggle = bindWindowToggle(vttToolsBtn, toolsWin);
 
@@ -3272,6 +3997,53 @@ const characterSheetCallbacks = {
   onInspectRule: (ruleId: number) => {
     void codexCtrl.openRule(ruleId).then(() => syncCodexToggle());
   },
+  onSearchCodex: async (
+    query: string,
+    opts?: { categories?: string[]; fallbackQuery?: string }
+  ) => {
+    const candidates = buildCodexSearchQueries(query, opts?.fallbackQuery);
+    const prefCats = opts?.categories ?? [];
+    for (const q of candidates) {
+      // First try preferred categories for highest relevance
+      for (const cat of prefCats) {
+        try {
+          const { rules } = await api.searchPf1eRules({ q, category: cat, limit: 10 });
+          if (rules.length > 0) {
+            const best =
+              rules.find((r) => r.title.toLowerCase() === q.toLowerCase()) ??
+              rules.find((r) => r.title.toLowerCase().startsWith(q.toLowerCase())) ??
+              rules[0];
+            await codexCtrl.openRule(best.id);
+            syncCodexToggle();
+            return best.id;
+          }
+        } catch {
+          // try next
+        }
+      }
+      // Fallback: search across all Codex categories
+      try {
+        const { rules } = await api.searchPf1eRules({ q, limit: 10 });
+        if (rules.length > 0) {
+          const best =
+            rules.find((r) => r.title.toLowerCase() === q.toLowerCase()) ??
+            rules.find((r) => r.title.toLowerCase().startsWith(q.toLowerCase())) ??
+            rules[0];
+          await codexCtrl.openRule(best.id);
+          syncCodexToggle();
+          return best.id;
+        }
+      } catch {
+        // try next
+      }
+    }
+    const fallback = candidates[0] || query.trim();
+    if (fallback) {
+      await codexCtrl.openSearch(fallback);
+      syncCodexToggle();
+    }
+    return null;
+  },
   onCharacterSaved: (saved: Pf1eCharacter) => {
     characterCacheById.set(saved.id, saved);
     void refreshActorsCharacters?.();
@@ -3285,13 +4057,17 @@ const characterSheetCallbacks = {
 const codexCtrl = createCodexWindow({
   onPostToChat: () => refreshChat(),
   onImportBestiary: async (rule, category) => {
-    await api.importBestiaryCharacter(rule.id, category);
+    await api.importBestiaryCharacter(
+      rule.id,
+      category,
+      category === 'mob' ? runtime.activeSceneId : undefined
+    );
     await refreshActorsCharacters?.();
   },
   onApplyRule: (rule) => {
     if (rule.category === 'bestiary') {
       void api
-        .importBestiaryCharacter(rule.id, 'mob')
+        .importBestiaryCharacter(rule.id, 'mob', runtime.activeSceneId)
         .then(({ character }) => {
           openCharacterSheet(character, characterSheetCallbacks);
           return refreshActorsCharacters?.();
@@ -3453,6 +4229,9 @@ objectBar = createObjectBar({
   onAutomationsChanged: () => {
     automationsCtrl?.syncUI();
   },
+  onObjectsChanged: () => {
+    objectsCtrl?.syncUI();
+  },
   onEditAutomation: (auto) => {
     automationsCtrl?.openEditorFor(auto);
   },
@@ -3498,9 +4277,20 @@ syncGmOnlySections = () => {
   const isGm = runtime.currentUser?.role === 'gm';
   if (!isGm) {
     runtime.simulatePlayerView = false;
+    if (
+      runtime.activeTool === 'place-light' ||
+      runtime.activeTool === 'draw-ambient-zone'
+    ) {
+      runtime.activeTool = 'select';
+      runtime.pendingLight = null;
+      runtime.pendingAmbientZone = null;
+      runtime.draftAmbientZone = null;
+    }
   }
-  fogAccordion.section.style.display = isGm ? '' : 'none';
+  lightingAccordion.section.style.display = isGm ? '' : 'none';
   losAccordion.section.style.display = isGm ? '' : 'none';
+  fogAccordion.section.style.display = isGm ? '' : 'none';
+  objectsAccordion.section.style.display = isGm ? '' : 'none';
   automationsAccordion.section.style.display = isGm ? '' : 'none';
   menuWin.setTabVisible?.('Scene', isGm);
   menuWin.setTabVisible?.('Config', isGm);
@@ -3532,6 +4322,15 @@ const lobbyView = createLobbyView({
     }
     lobbyView.hide();
     connectRealtimeSync();
+    const requestedSceneParam = new URLSearchParams(window.location.search).get('scene');
+    const requestedSceneId = requestedSceneParam ? Number(requestedSceneParam) : NaN;
+    if (
+      Number.isInteger(requestedSceneId) &&
+      requestedSceneId > 0 &&
+      (runtime.currentUser?.role === 'gm' || runtime.currentUser?.isAdmin)
+    ) {
+      await api.activateScene(requestedSceneId).catch(() => {});
+    }
     await Promise.all([
       refreshActorsCharacters?.(),
       restoreState(syncAllUI),
@@ -3545,6 +4344,7 @@ const lobbyView = createLobbyView({
       codexCtrl.refresh(undefined, true),
       handoutsCtrl.refresh(),
       automationsCtrl?.refreshAssets(),
+      objectsCtrl?.refreshAssets(),
     ]);
   },
   onLogout: () => {
@@ -3555,6 +4355,10 @@ const lobbyView = createLobbyView({
 setAutomationEngineCallbacks({
   onAutomationsChanged: () => {
     automationsCtrl?.syncUI();
+    objectBar?.sync(false);
+  },
+  onObjectsChanged: () => {
+    objectsCtrl?.syncUI();
     objectBar?.sync(false);
   },
   onRefreshChat: async () => {
@@ -3586,7 +4390,9 @@ setAutomationEngineCallbacks({
 initRealtimeSync({
   onUiSync: () => {
     syncAllUI();
-    void refreshScenes();
+  },
+  onCombatSynced: () => {
+    combatCtrl?.applySyncedCombat();
   },
   onChatMessage: (msg) => {
     combatCtrl?.handleChatMessage(msg);
@@ -3600,6 +4406,7 @@ initRealtimeSync({
   },
   onHandoutsUpdated: () => {
     void handoutsCtrl.refresh();
+    void objectsCtrl?.refreshAssets();
   },
   onAutomationAssetsUpdated: () => {
     void automationsCtrl?.refreshAssets();
@@ -3646,6 +4453,15 @@ void (async () => {
       return;
     }
     connectRealtimeSync();
+    const requestedSceneParam = new URLSearchParams(window.location.search).get('scene');
+    const requestedSceneId = requestedSceneParam ? Number(requestedSceneParam) : NaN;
+    if (
+      Number.isInteger(requestedSceneId) &&
+      requestedSceneId > 0 &&
+      (runtime.currentUser?.role === 'gm' || runtime.currentUser?.isAdmin)
+    ) {
+      await api.activateScene(requestedSceneId).catch(() => {});
+    }
     await Promise.all([
       refreshActorsCharacters?.(),
       restoreState(syncAllUI),
@@ -3659,6 +4475,7 @@ void (async () => {
       codexCtrl.refresh(undefined, true),
       handoutsCtrl.refresh(),
       automationsCtrl?.refreshAssets(),
+      objectsCtrl?.refreshAssets(),
     ]);
   } catch {
     loginView.show();
